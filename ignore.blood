@@ -1,0 +1,96 @@
+/// The messages the original skips by default: merges, reverts, fixups and bare version numbers.
+namespace cml.ignore
+
+fn drop_prefix(s: str, p: str) -> Option<str> {
+    if s.starts_with(p) { .Some(s[p.len()..s.len()].clone()) } else { .None }
+}
+
+/// Removes the first `[skip ci]`-like marker between `open` and `close`.
+fn drop_skip(s: str, open: u8, close: u8) -> str {
+    let words: Vec<str> = ["skip", "ci"]
+    for at in 0..s.len() {
+        if s.byte(at) != open { continue }
+        for a in words {
+            for b in words {
+                let sep = at + 1 + a.len()
+                if !cml.text.at_ci(s, at + 1, a) || sep >= s.len() || !std.text.is_char_boundary(s, sep) { continue }
+                let d = std.text.decode_char(s, sep)
+                if d.c != '-' && !cml.text.is_space(d.c) { continue }
+                let end = sep + d.len + b.len()
+                if cml.text.at_ci(s, sep + d.len, b) && end < s.len() && s.byte(end) == close {
+                    return "${s[0..at]}${s[end + 1..s.len()]}"
+                }
+            }
+        }
+    }
+    s.clone()
+}
+
+fn number_end(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && std.text.is_ascii_digit(s.byte(i)) { i += 1 }
+    i
+}
+
+/// Dot-separated identifiers. Numbers may not start with a zero in a pre-release.
+fn identifiers(s: str, strict: bool) -> bool {
+    for part in s.split(".") {
+        if part.len() == 0 { return false }
+        let digits = true
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != '-' { return false }
+            if !std.text.is_ascii_digit(b) { digits = false }
+        }
+        if strict && digits && part.len() > 1 && part.byte(0) == '0' { return false }
+    }
+    true
+}
+
+pub fn is_version(text: str) -> bool {
+    if text.len() > 256 { return false }
+    let at: u64 = if text.starts_with("v") { 1 } else { 0 }
+    for k in 0..3 {
+        if k > 0 {
+            if at >= text.len() || text.byte(at) != '.' { return false }
+            at += 1
+        }
+        let end = number_end(text, at)
+        if end == at || (end - at > 1 && text.byte(at) == '0') || end - at > 16 { return false }
+        if (std.text.parse_u64(text[at..end]) ?? std.u64.MAX) > 9007199254740991 { return false }
+        at = end
+    }
+    let rest = text[at..text.len()].clone()
+    let build = rest.find("+") ?? rest.len()
+    if build < rest.len() && !identifiers(rest[build + 1..rest.len()], false) { return false }
+    if build == 0 { return true }
+    rest.byte(0) == '-' && identifiers(rest[1..build], true)
+}
+
+fn version_commit(message: str) -> bool {
+    let line = message[0..message.find("\n") ?? message.len()].clone()
+    if line.starts_with("chore:") { line = line[6..line.len()].clone() }
+    else if line.starts_with("chore(") {
+        let end = line.find(")") ?? 0
+        if end > 6 && line.matches_at(end, "):") { line = line[end + 2..line.len()].clone() }
+    }
+    is_version(cml.text.trim(drop_skip(drop_skip(line, '[', ']'), '(', ')')))
+}
+
+/// `message` has no trailing white space.
+pub fn ignored(message: str) -> bool {
+    if message.starts_with("Merge pull request") || message.starts_with("Merge remote-tracking branch")
+        || message.starts_with("Automatic merge") || message.starts_with("amend!") || message.starts_with("fixup!")
+        || message.starts_with("squash!") || message.starts_with("Revert ") || message.starts_with("revert ")
+        || message.starts_with("Reapply ") || message.starts_with("reapply ") { return true }
+    if message.starts_with("Merge") || message.starts_with("Auto-merged ") {
+        let first = cml.text.first_segment(message)
+        let s = first.text
+        if first.clean && (s.starts_with("Merge branch ") || s.starts_with("Merge tag ")) { return true }
+        if drop_prefix(s, "Merge ") is .Some(r) { if first.clean && r.contains(" into ") { return true } }
+        if drop_prefix(s, "Auto-merged ") is .Some(r) { if r.contains(" into ") { return true } }
+        if drop_prefix(s, "Merged PR ") is .Some(r) { if r.contains(": ") { return true } }
+        if drop_prefix(s, "Merged ") is .Some(r) { if r.contains("in ") || r.contains("into ") { return true } }
+    }
+    version_commit(message)
+}

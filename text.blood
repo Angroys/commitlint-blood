@@ -1,0 +1,136 @@
+/// Text helpers with JavaScript's rules, which the original's behaviour depends on: UTF-16
+/// lengths, what counts as white space, and which characters end a line for `.` in a pattern.
+namespace cml.text
+
+/// JavaScript's `\s`, which is also what its `trim` removes.
+pub fn is_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a)
+        || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000 || c == 0xfeff
+}
+
+/// A character that `.` doesn't match.
+pub fn is_line_end(c: u32) -> bool { c == 10 || c == 13 || c == 0x2028 || c == 0x2029 }
+
+/// JavaScript's `\w`: ASCII only.
+pub fn is_word(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }
+
+pub fn all_space(s: str) -> bool {
+    for c in s.chars() { if !is_space(c) { return false } }
+    true
+}
+
+pub fn has_line_end(s: str) -> bool {
+    for c in s.chars() { if is_line_end(c) { return true } }
+    false
+}
+
+pub fn trim_start(s: str) -> str {
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        if !is_space(d.c) { break }
+        at += d.len
+    }
+    s[at..s.len()].clone()
+}
+
+pub fn trim_end(s: str) -> str {
+    let end = s.len()
+    while end > 0 {
+        let at = std.text.char_start_before(s, end)
+        if !is_space(std.text.scalar_at(s, at)) { break }
+        end = at
+    }
+    s[0..end].clone()
+}
+
+pub fn trim(s: str) -> str { trim_end(trim_start(s)) }
+
+/// Length in UTF-16 units, as JavaScript counts it.
+pub fn units(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() { n += if c > 0xffff { 2 } else { 1 } }
+    n
+}
+
+/// Splits at `\r?\n`.
+pub fn lines(s: str) -> Vec<str> {
+    let parts = s.split("\n")
+    let last = parts.len()
+    let out: Vec<str> = Vec.with_capacity<str>(last)
+    for i in 0..last {
+        let p = parts[i]
+        if i + 1 < last && p.ends_with("\r") { out.push(p[0..p.len() - 1].clone()) } else { out.push(p.clone()) }
+    }
+    out
+}
+
+pub fn trim_newlines(s: str) -> str {
+    let from: u64 = 0
+    let to = s.len()
+    while from < to && (s.byte(from) == '\n' || s.byte(from) == '\r') { from += 1 }
+    while to > from && (s.byte(to - 1) == '\n' || s.byte(to - 1) == '\r') { to -= 1 }
+    s[from..to].clone()
+}
+
+/// The start of `s` up to the first line end, and whether a real line break or the end follows it.
+pub struct First { pub text: str, pub clean: bool }
+
+pub fn first_segment(s: str) -> First {
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        if is_line_end(d.c) {
+            let clean = d.c == 10 || (d.c == 13 && at + 1 < s.len() && s.byte(at + 1) == '\n')
+            return First { text: s[0..at].clone(), clean }
+        }
+        at += d.len
+    }
+    First { text: s.clone(), clean: true }
+}
+
+/// Bits for the Unicode categories the original's patterns name.
+const LETTER_MARK_NUMBER: u8 = 0
+const LETTER_NUMBER: u8 = 1
+const CASED: u8 = 2
+
+fn category(c: u32, set: u8) -> bool {
+    let mask = if set == CASED {
+        regex.ucd.gc_mask("Lu") | regex.ucd.gc_mask("Ll") | regex.ucd.gc_mask("Lt")
+    } else if set == LETTER_NUMBER { regex.ucd.gc_mask("L") | regex.ucd.gc_mask("N") }
+    else { regex.ucd.gc_mask("L") | regex.ucd.gc_mask("M") | regex.ucd.gc_mask("N") }
+    let table = regex.ucd.decode_gc()
+    let ranges = regex.ucd.general_ranges_from(table.view_of(), mask)
+    let x = c.to_u64()
+    let lo: u64 = 0
+    let hi = ranges.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if ranges.get(mid).hi <= x { lo = mid + 1 } else { hi = mid }
+    }
+    lo < ranges.len() && ranges.get(lo).lo <= x
+}
+
+/// `[\p{L}\p{M}\p{N}]`
+pub fn is_lmn(c: u32) -> bool {
+    if c < 128 { std.text.is_ascii_alnum(c.to_u8()) } else { category(c, LETTER_MARK_NUMBER) }
+}
+
+/// `[\p{L}\p{N}]`
+pub fn is_ln(c: u32) -> bool {
+    if c < 128 { std.text.is_ascii_alnum(c.to_u8()) } else { category(c, LETTER_NUMBER) }
+}
+
+/// `[\p{Ll}\p{Lu}\p{Lt}]`
+pub fn is_cased(c: u32) -> bool {
+    if c < 128 { std.text.is_ascii_alpha(c.to_u8()) } else { category(c, CASED) }
+}
+
+/// Whether `s` holds `needle` at byte `at`, ignoring ASCII case.
+pub fn at_ci(s: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > s.len() { return false }
+    for i in 0..needle.len() {
+        if std.text.ascii_lower(s.byte(at + i)) != std.text.ascii_lower(needle.byte(i)) { return false }
+    }
+    true
+}

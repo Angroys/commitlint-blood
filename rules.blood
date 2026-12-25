@@ -1,0 +1,476 @@
+/// The rules, with the original's messages.
+namespace cml.rules
+
+/// Every rule, in the order the original lists them.
+pub const NAMES: [str; 39] = [
+    "body-case", "body-empty", "body-full-stop", "body-leading-blank", "body-max-length", "body-max-line-length",
+    "body-min-length", "breaking-change-exclamation-mark", "footer-empty", "footer-leading-blank", "footer-max-length",
+    "footer-max-line-length", "footer-min-length", "header-breaking-change", "header-case", "header-full-stop",
+    "header-max-length", "header-min-length", "header-trim", "references-empty", "scope-case", "scope-delimiter-style",
+    "scope-empty", "scope-enum", "scope-max-length", "scope-min-length", "signed-off-by", "subject-case", "subject-empty",
+    "subject-exclamation-mark", "subject-full-stop", "subject-max-length", "subject-min-length", "trailer-exists",
+    "type-case", "type-empty", "type-enum", "type-max-length", "type-min-length"
+]
+
+pub struct Rule {
+    pub name: str
+    pub level: u64
+    pub never: bool
+    pub value: Option<std.json.Value>
+}
+
+pub struct Verdict { pub ok: bool, pub message: str }
+
+/// The original stops with an exception here.
+pub struct RuleError { pub why: str }
+
+fn pass() -> Verdict { Verdict { ok: true, message: "" } }
+fn verdict(ok: bool, message: str) -> Verdict { Verdict { ok, message: message.clone() } }
+
+/// JavaScript's text form of a number: `100`, not `100.0` or `1e2`.
+pub fn show_number(text: str) -> str {
+    let x = std.num.parse_f64(text) ?? std.f64.NAN
+    if std.f64.is_nan(x) { return text.clone() }
+    let out = ""
+    if x.to_i64().to_f64() == x && x > -9e15 && x < 9e15 { out.push_i64(x.to_i64()) } else { out.push_f64_shortest(x) }
+    out
+}
+
+/// How a value reads inside a JavaScript template string.
+pub fn show(v: std.json.Value) -> str {
+    match v {
+        .Null => "null"
+        .Bool { value } => if value { "true" } else { "false" }
+        .Number { value } => show_number(value.text)
+        .Str { value } => value.clone()
+        .List { items } => join(items, ",")
+        .Object { .. } => "[object Object]"
+    }
+}
+
+fn join(items: buf<std.json.Value>, sep: str) -> str {
+    let out = ""
+    for i in 0..items.len() {
+        if i > 0 { out.push(sep) }
+        if !(items.get(i) is .Null) { out.push(show(items.get(i))) }
+    }
+    out
+}
+
+fn number(v: Option<std.json.Value>) -> f64 {
+    let .Some(x) = v else { return 0.0 }
+    match x {
+        .Null => 0.0
+        .Bool { value } => if value { 1.0 } else { 0.0 }
+        .Number { value } => std.num.parse_f64(value.text) ?? std.f64.NAN
+        .Str { value } => {
+            let t = cml.text.trim(value)
+            if t.len() == 0 { 0.0 } else if t == "Infinity" { std.f64.INFINITY } else { std.num.parse_f64(t) ?? std.f64.NAN }
+        }
+        _ => std.f64.NAN
+    }
+}
+
+fn limit(v: Option<std.json.Value>) -> str { if v is .Some(x) { show(x) } else { "0" } }
+
+fn text(s: Option<str>) -> str { if s is .Some(x) { x.clone() } else { "" } }
+
+fn long_ok(s: str, max: f64) -> bool { cml.text.units(s).to_f64() <= max }
+fn short_ok(s: str, min: f64) -> bool { cml.text.units(s).to_f64() >= min }
+
+/// A trailer with an email address: `^[\w-]+:\s.*<[^<>\s@]+@[^<>\s@]+>\s*$`
+fn is_email_trailer(line: str) -> bool {
+    let i: u64 = 0
+    while i < line.len() && (cml.text.is_word(line.byte(i)) || line.byte(i) == '-') { i += 1 }
+    if i == 0 || i + 1 >= line.len() || line.byte(i) != ':' { return false }
+    if !cml.text.is_space(std.text.scalar_at(line, i + 1)) { return false }
+    let s = cml.text.trim_end(line)
+    if s.len() < i + 3 || !s.ends_with(">") || cml.text.has_line_end(s) { return false }
+    let open = s.rfind("<") ?? 0
+    if open < i + 2 { return false }
+    let inside = s[open + 1..s.len() - 1].clone()
+    let at = inside.find("@") ?? 0
+    if at == 0 || at + 1 >= inside.len() || inside.contains(">") { return false }
+    if inside[at + 1..inside.len()].clone().contains("@") { return false }
+    for c in inside.chars() { if cml.text.is_space(c) { return false } }
+    true
+}
+
+/// `\bhttps?:\/\/\S+`
+fn has_address(line: str) -> bool {
+    let at: u64 = 0
+    while true {
+        let i = line.find_from("http", at) ?? line.len()
+        if i >= line.len() { return false }
+        at = i + 4
+        if i > 0 && cml.text.is_word(line.byte(i - 1)) { continue }
+        let p = i + 4
+        if p < line.len() && line.byte(p) == 's' { p += 1 }
+        if line.matches_at(p, "://") && p + 3 < line.len() && !cml.text.is_space(std.text.scalar_at(line, p + 3)) { return true }
+    }
+    false
+}
+
+fn lines_ok(s: str, max: f64) -> bool {
+    for line in cml.text.lines(s) {
+        if !long_ok(line, max) && !has_address(line) && !is_email_trailer(line) { return false }
+    }
+    true
+}
+
+struct Check { name: str, never: bool }
+
+fn checks(v: Option<std.json.Value>) -> Vec<Check> {
+    let out: Vec<Check> = []
+    let .Some(x) = v else { return out }
+    match x {
+        .List { items } => { for i in 0..items.len() { push_check(mut out, items.get(i)) } }
+        _ => push_check(mut out, x)
+    }
+    out
+}
+
+fn push_check(mut out: Vec<Check>, v: std.json.Value) {
+    if v is .Object {
+        let name = if v.get_view("case") is .Some(c) { show(c) } else { "" }
+        let never = if v.get_view("when") is .Some(w) { show(w) == "never" } else { false }
+        out.push(Check { name, never })
+    } else { out.push(Check { name: show(v), never: false }) }
+}
+
+fn in_case(s: str, name: str) -> bool fails { RuleError } {
+    try { cml.case.matches(s, if name.len() == 0 { "lowercase" } else { name })? } catch {
+        cml.case.UnknownCase { name } => fail RuleError { why: "to-case: Unknown target case \"$name\"" }
+    }
+}
+
+/// `parts` are the pieces that must all have the case: one text, or the segments of a scope.
+fn case_rule(what: str, parts: Vec<str>, list: Vec<Check>, never: bool) -> Verdict fails { RuleError } {
+    let all: Vec<str> = []
+    let hits: Vec<str> = []
+    for c in list {
+        let good = true
+        for p in parts { if good && !in_case(p, c.name)? { good = false } }
+        if c.never { good = !good }
+        all.push(c.name.clone())
+        if good { hits.push(c.name.clone()) }
+    }
+    let matched = hits.len() > 0
+    let names = std.text.join(if never && matched { hits } else { all }, ", ")
+    verdict(matched != never, if never { "$what must not be $names" } else { "$what must be $names" })
+}
+
+fn ends_with_value(s: str, v: Option<std.json.Value>) -> bool {
+    if s.len() == 0 { return false }
+    let last = std.text.scalar_at(s, std.text.char_start_before(s, s.len()))
+    if last > 0xffff { return false }
+    let want = if v is .Some(x) { if x is .Str(t) { t.clone() } else { return false } } else { "." }
+    want == std.text.from_scalar(last)
+}
+
+fn empty_rule(what: str, s: Option<str>, never: bool) -> Verdict {
+    let full = text(s).len() > 0
+    if never { verdict(full, "$what may not be empty") } else { verdict(!full, "$what must be empty") }
+}
+
+/// Values of a list that are text; other types can never equal a word in the message.
+struct Words { found: bool, list: Vec<str>, shown: str }
+
+fn words(v: Option<std.json.Value>) -> Words {
+    if v is .Some(x) {
+        if x is .List { items } {
+            let list: Vec<str> = []
+            for i in 0..items.len() { if items.get(i) is .Str(s) { list.push(s.clone()) } }
+            return Words { found: true, list, shown: join(items, ", ") }
+        }
+        return Words { found: false, list: [], shown: "" }
+    }
+    Words { found: true, list: [], shown: "" }
+}
+
+fn delimiters(v: Option<std.json.Value>) -> Vec<str> {
+    if v is .Some(x) {
+        if x.get_view("delimiters") is .Some(d) {
+            let w = words(.Some(d.to_owned()))
+            if w.list.len() > 0 { return w.list }
+        }
+    }
+    ["/", "\\", ","]
+}
+
+/// Splits a scope at any delimiter; a comma also takes one space after it.
+fn segments(scope: str, seps: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < scope.len() {
+        let width: u64 = 0
+        for d in seps {
+            if d.len() == 0 || !scope.matches_at(at, d) { continue }
+            width = d.len()
+            if d == "," && scope.matches_at(at + 1, " ") { width = 2 }
+            break
+        }
+        if width == 0 { at += 1; continue }
+        out.push(scope[from..at].clone())
+        at += width
+        from = at
+    }
+    out.push(scope[from..scope.len()].clone())
+    out
+}
+
+fn scope_enum(scope: str, kind: str, never: bool, value: Option<std.json.Value>) -> Verdict fails { RuleError } {
+    if scope.len() == 0 { return pass() }
+    let object = if value is .Some(x) { !(x is .List) } else { false }
+    let allowed = words(value)
+    let suffix = ""
+    if object {
+        let general: Option<std.json.Value> = .None
+        if value is .Some(x) {
+            if x.get_view("scopes") is .Some(s) { general = .Some(s.to_owned()) }
+            if kind.len() > 0 && x.get_view("scopesByType") is .Some(by) {
+                if by.get_view(kind) is .Some(s) {
+                    if !(s is .Null) { general = .Some(s.to_owned()); suffix = " for type $kind" }
+                }
+            }
+        }
+        if general.is_none() { fail RuleError { why: "scope-enum needs a list of scopes" } }
+        allowed = words(general)
+    }
+    if !allowed.found { fail RuleError { why: "scope-enum needs a list of scopes" } }
+    if allowed.list.len() == 0 && allowed.shown.len() == 0 { return pass() }
+    let whole = allowed.list.contains(scope)
+    let any = whole
+    let every = true
+    for s in segments(scope, if object { delimiters(value) } else { ["/", "\\", ","] }) {
+        if allowed.list.contains(s) { any = true } else { every = false }
+    }
+    if never { verdict(!any, "scope must not be one of [${allowed.shown}]$suffix") }
+    else { verdict(every || whole, "scope must be one of [${allowed.shown}]$suffix") }
+}
+
+/// The original looks for runs of characters that aren't letters, digits, `_` or `-`.
+fn delimiter_style(scope: str, never: bool, value: Option<std.json.Value>) -> Verdict {
+    if scope.len() == 0 { return pass() }
+    let w = words(value)
+    let allowed: Vec<str> = if w.list.len() > 0 { w.list.clone() } else { ["/", "\\", ","] }
+    let shown = if w.shown.len() > 0 { w.shown.clone() } else { "/, \\, ," }
+    let good = true
+    let run = ""
+    let cs: Vec<u32> = []
+    for c in scope.chars() { let u: u32 = c; cs.push(u) }
+    for i in 0..=cs.len() {
+        let inside = i < cs.len() && cs[i] != '_' && cs[i] != '-'
+            && (if run.len() == 0 { !cml.text.is_lmn(cs[i]) } else { !cml.text.is_ln(cs[i]) })
+        if inside { run.push_scalar(cs[i]); continue }
+        if run.len() > 0 {
+            if !allowed.contains(if cml.text.trim(run) == "," { "," } else { run }) { good = false }
+            run = ""
+        }
+    }
+    verdict(good != never, if never { "scope delimiters must not be one of [$shown]" } else { "scope delimiters must be one of [$shown]" })
+}
+
+/// `^\(cherry picked from commit [0-9a-f]{7,64}\)$`, ignoring case.
+fn is_cherry_pick(line: str) -> bool {
+    let s = cml.text.trim(line)
+    if !cml.text.at_ci(s, 0, "(cherry picked from commit ") || !s.ends_with(")") || s.len() < 35 || s.len() > 92 { return false }
+    for i in 27..s.len() - 1 { if !std.text.is_ascii_hexdigit(s.byte(i)) { return false } }
+    true
+}
+
+fn signed_off(raw: str, want: str) -> bool {
+    let kept: Vec<str> = []
+    for line in cml.text.lines(raw) {
+        if line.starts_with("#") || is_cherry_pick(line) { continue }
+        kept.push(if cml.text.all_space(line) { "" } else { line.clone() })
+    }
+    let end = kept.len()
+    while end > 0 && kept[end - 1].len() == 0 { end -= 1 }
+    while end > 0 && kept[end - 1].len() > 0 {
+        if kept[end - 1].starts_with(want) { return true }
+        end -= 1
+    }
+    false
+}
+
+fn has_trailer(raw: str, want: str) -> bool needs { std.sys.Process } {
+    let out = cml.git.with_input(["interpret-trailers", "--parse"], raw)
+    for line in cml.text.lines(out) { if line.starts_with(want) { return true } }
+    false
+}
+
+fn marks_breaking(header: str) -> bool { cml.parse.split_header(header, .Unicode, true, true).is_some() }
+
+/// `/^BREAKING[ -]CHANGE:/m`
+fn breaking_line(s: str) -> bool {
+    let fresh = true
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        if fresh && (s.matches_at(at, "BREAKING CHANGE:") || s.matches_at(at, "BREAKING-CHANGE:")) { return true }
+        fresh = cml.text.is_line_end(d.c)
+        at += d.len
+    }
+    false
+}
+
+fn blank_before_footer(raw: str, footer: str) -> bool {
+    let all = cml.text.lines(raw)
+    let first = cml.text.lines(footer)[0].clone()
+    let n = all.len()
+    let found = n
+    for i in 0..n { if all[i] == first { found = i; break } }
+    // JavaScript's `slice` counts a negative start from the end.
+    let at = if found == n { if n >= 2 { n - 2 } else { 0 } } else if found == 0 { n - 1 } else { found - 1 }
+    all[at].len() == 0
+}
+
+fn blank_rule(what: str, blank: bool, never: bool) -> Verdict {
+    if never { verdict(!blank, "$what may not have leading blank line") } else { verdict(blank, "$what must have leading blank line") }
+}
+
+fn stop_rule(what: str, stop: bool, never: bool) -> Verdict {
+    if never { verdict(!stop, "$what may not end with full stop") } else { verdict(stop, "$what must end with full stop") }
+}
+
+fn header_trim(h: str) -> Verdict {
+    if h.len() == 0 { return pass() }
+    let before = cml.text.trim_start(h).len() < h.len()
+    let after = cml.text.trim_end(h).len() < h.len()
+    if before && after { return verdict(false, "header must not be surrounded by whitespace") }
+    if before { return verdict(false, "header must not start with whitespace") }
+    if after { return verdict(false, "header must not end with whitespace") }
+    pass()
+}
+
+fn scope_empty(c: cml.parse.Commit, never: bool) -> Verdict {
+    let empty = text(c.scope).len() == 0
+    if never { return verdict(!empty, "scope may not be empty") }
+    let subject = text(c.subject)
+    let header = text(c.header)
+    if empty && subject.len() > 0 && c.kind.is_some() && header.ends_with(subject) {
+        let before = cml.text.trim_end(header[0..header.len() - subject.len()])
+        let kind = text(c.kind)
+        if before.ends_with("$kind():") || before.ends_with("$kind()!:") {
+            return verdict(false, "scope must be empty, remove the empty \"()\"")
+        }
+    }
+    verdict(empty, "scope must be empty")
+}
+
+/// `body-max-length` and its relatives.
+fn length_rule(part: str, s: str, kind: str, v: Option<std.json.Value>) -> Verdict {
+    if s.len() == 0 { return pass() }
+    let n = limit(v)
+    if kind == "max-length" { verdict(long_ok(s, number(v)), "$part must not be longer than $n characters") }
+    else if kind == "min-length" { verdict(short_ok(s, number(v)), "$part must not be shorter than $n characters") }
+    else { verdict(lines_ok(s, number(v)), "$part's lines must not be longer than $n characters") }
+}
+
+fn first_cased(s: str) -> bool {
+    let t = cml.text.trim_start(s)
+    t.len() > 0 && cml.text.is_cased(std.text.scalar_at(t, 0))
+}
+
+pub fn run(r: Rule, c: cml.parse.Commit) -> Verdict needs { std.sys.Process } fails { RuleError } {
+    let n: view str = r.name
+    let never = r.never
+    let cut = n.find("-") ?? 0
+    let part = n[0..cut].clone()
+    let kind = n[cut + 1..n.len()].clone()
+    let piece = if part == "header" { c.header.clone() } else if part == "type" { c.kind.clone() }
+        else if part == "scope" { c.scope.clone() } else if part == "subject" { c.subject.clone() }
+        else if part == "body" { c.body.clone() } else if part == "footer" { c.footer.clone() } else { Option<str>.None }
+    let s = text(piece)
+
+    if n == "scope-empty" { return scope_empty(c, never) }
+    if n == "references-empty" {
+        return if never { verdict(c.has_reference, "references may not be empty") } else { verdict(!c.has_reference, "references must be empty") }
+    }
+    if kind == "empty" { return empty_rule(part, piece, never) }
+    if part == "header" && (kind == "max-length" || kind == "min-length") {
+        let now = if piece.is_some() { "${cml.text.units(s)}" } else { "undefined" }
+        let want = limit(r.value)
+        return if kind == "max-length" {
+            verdict(piece.is_some() && long_ok(s, number(r.value)), "header must not be longer than $want characters, current length is $now")
+        } else {
+            verdict(piece.is_some() && short_ok(s, number(r.value)), "header must not be shorter than $want characters, current length is $now")
+        }
+    }
+    if kind == "max-length" || kind == "min-length" || kind == "max-line-length" { return length_rule(part, s, kind, r.value) }
+    if kind == "case" {
+        if s.len() == 0 { return pass() }
+        if part == "header" && !std.text.is_ascii_alpha(s.byte(0)) { return pass() }
+        if part == "subject" && !first_cased(s) { return pass() }
+        if part == "scope" {
+            if r.value is .Some(v) {
+                if v is .Object {
+                    let cases: Option<std.json.Value> = if v.get_view("cases") is .Some(x) { .Some(x.to_owned()) } else { .None }
+                    if cases.is_none() { fail RuleError { why: "scope-case needs a list of cases" } }
+                    return case_rule(part, segments(s, delimiters(r.value)), checks(cases), never)?
+                }
+            }
+            return case_rule(part, segments(s, ["/", "\\", ","]), checks(r.value), never)?
+        }
+        return case_rule(part, [s], checks(r.value), never)?
+    }
+    if n == "body-full-stop" {
+        if s.len() == 0 { return pass() }
+        return stop_rule(part, ends_with_value(s, r.value), never)
+    }
+    if n == "header-full-stop" { return stop_rule(part, ends_with_value(s, r.value), never) }
+    if n == "subject-full-stop" {
+        let h = text(c.header)
+        let colon = h.find(":") ?? 0
+        if colon > 0 && colon + 1 == h.len() { return pass() }
+        return stop_rule(part, ends_with_value(h, r.value) && !h.ends_with("..."), never)
+    }
+    if n == "body-leading-blank" {
+        if s.len() == 0 { return pass() }
+        let all = cml.text.lines(c.raw)
+        return blank_rule(part, all.len() > 1 && all[1].len() == 0, never)
+    }
+    if n == "footer-leading-blank" {
+        if s.len() == 0 { return pass() }
+        return blank_rule(part, blank_before_footer(c.raw, s), never)
+    }
+    if n == "header-breaking-change" {
+        if s.len() == 0 { return pass() }
+        let hit = s.starts_with("BREAKING CHANGE:") || s.starts_with("BREAKING-CHANGE:")
+        return if never {
+            verdict(!hit, "header must not start with BREAKING CHANGE; mark breaking changes with ! after the type or a BREAKING CHANGE footer")
+        } else { verdict(hit, "header must start with BREAKING CHANGE") }
+    }
+    if n == "header-trim" { return header_trim(s) }
+    if n == "type-enum" {
+        if s.len() == 0 { return pass() }
+        let w = words(r.value)
+        if !w.found { fail RuleError { why: "type-enum needs a list of types" } }
+        let known = w.list.contains(s)
+        return verdict(known != never, if never { "type must not be one of [${w.shown}]" } else { "type must be one of [${w.shown}]" })
+    }
+    if n == "scope-enum" { return scope_enum(s, text(c.kind), never, r.value)? }
+    if n == "scope-delimiter-style" { return delimiter_style(s, never, r.value) }
+    if n == "signed-off-by" {
+        let hit = signed_off(c.raw, if r.value is .Some(v) { show(v) } else { "" })
+        return verdict(hit != never, if never { "message must not be signed off" } else { "message must be signed off" })
+    }
+    if n == "trailer-exists" {
+        let want = if r.value is .Some(v) { show(v) } else { "" }
+        let hit = has_trailer(c.raw, want)
+        return verdict(hit != never, if never { "message must not have `$want` trailer" } else { "message must have `$want` trailer" })
+    }
+    let h = text(c.header)
+    if n == "subject-exclamation-mark" {
+        if h.len() == 0 { return pass() }
+        return verdict(marks_breaking(h) != never,
+            "subject ${if never { "must not" } else { "must" }} have an exclamation mark in the subject to identify a breaking change")
+    }
+    // breaking-change-exclamation-mark
+    let f = text(c.footer)
+    if h.len() == 0 && f.len() == 0 { return pass() }
+    let same = marks_breaking(h) == breaking_line(f)
+    verdict(same != never, "breaking changes ${if never { "must not" } else { "must" }} have both an exclamation mark in the header and BREAKING CHANGE in the footer to identify a breaking change")
+}

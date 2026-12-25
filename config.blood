@@ -1,0 +1,583 @@
+/// Finds, reads, checks and merges the configuration. Only JSON and YAML are read: a JavaScript or
+/// TypeScript file would need a JavaScript engine, so finding one is an error, never a silent skip.
+namespace cml.config
+
+pub struct Bad { pub why: str }
+
+/// The parsed file and where it was found; `path` is empty when there is none.
+struct Loaded { path: str, value: std.json.Value }
+
+pub const HELP_URL: str = "https://github.com/conventional-changelog/commitlint/#what-is-commitlint"
+
+const PLACES: [str; 18] = [
+    "package.json", "package.yaml", ".commitlintrc", ".commitlintrc.json", ".commitlintrc.yaml", ".commitlintrc.yml",
+    ".commitlintrc.js", ".commitlintrc.cjs", ".commitlintrc.mjs", "commitlint.config.js", "commitlint.config.cjs",
+    "commitlint.config.mjs", ".commitlintrc.ts", ".commitlintrc.cts", ".commitlintrc.mts", "commitlint.config.ts",
+    "commitlint.config.cts", "commitlint.config.mts"
+]
+
+pub const CONVENTIONAL: str = r#"{"parserPreset":"conventional-changelog-conventionalcommits","rules":{
+"body-leading-blank":[1,"always"],"body-max-line-length":[2,"always",100],
+"footer-leading-blank":[1,"always"],"footer-max-line-length":[2,"always",100],
+"header-breaking-change":[2,"never"],"header-max-length":[2,"always",100],"header-trim":[2,"always"],
+"subject-case":[2,"never",["sentence-case","start-case","pascal-case","upper-case"]],
+"subject-empty":[2,"never"],"subject-full-stop":[2,"never","."],
+"type-case":[2,"always","lower-case"],"type-empty":[2,"never"],
+"type-enum":[2,"always",["build","chore","ci","docs","feat","fix","perf","refactor","revert","style","test"]]}}"#
+
+const ANGULAR: str = r#"{"parserPreset":{"parserOpts":{"headerPattern":"builtin:angular"}},"rules":{
+"subject-exclamation-mark":[2,"never"],"body-leading-blank":[1,"always"],"footer-leading-blank":[1,"always"],
+"header-max-length":[2,"always",72],"scope-case":[2,"always","lower-case"],
+"subject-case":[2,"never",["sentence-case","start-case","pascal-case","upper-case"]],
+"subject-empty":[2,"never"],"subject-full-stop":[2,"never","."],
+"type-case":[2,"always","lower-case"],"type-empty":[2,"never"],
+"type-enum":[2,"always",["build","ci","docs","feat","fix","perf","refactor","revert","style","test"]]}}"#
+
+fn put(mut o: std.json.ObjectBuilder, key: str, value: std.json.Value) {
+    for i in 0..o.keys.len() { if o.keys.get(i) == key { o.values.set(i, value.clone()); return } }
+    o.push(key, value)
+}
+
+fn find(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v.get_view(key) is .Some(x) { .Some(x.to_owned()) } else { .None }
+}
+
+fn known_rule(name: str) -> bool {
+    for n in cml.rules.NAMES { if n == name { return true } }
+    false
+}
+
+/// Objects merge key by key; anything else in `b` replaces what `a` has.
+fn merge(a: std.json.Value, b: std.json.Value) -> std.json.Value {
+    if !(a is .Object) { return b.clone() }
+    if b is .Object { keys, values } {
+        let out = std.json.object()
+        if a is .Object { keys: ak, values: av } { for i in 0..ak.len() { out.push(ak.get(i), av.get(i)) } }
+        for i in 0..keys.len() {
+            let key = keys.get(i).clone()
+            let old = a.get(key) ?? std.json.Value.Null
+            put(mut out, key, if old is .Object { merge(old, values.get(i)) } else { values.get(i).clone() })
+        }
+        return out.finish()
+    }
+    b.clone()
+}
+
+/// `merge` for whole configurations, where plugin lists are joined and `extends` stays out.
+fn merge_config(a: std.json.Value, b: std.json.Value) -> std.json.Value {
+    let next = std.json.object()
+    if b is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) == "extends" { continue }
+            if keys.get(i) == "plugins" {
+                let all: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                for side in [a.get("plugins") ?? std.json.Value.Null, values.get(i).clone()] {
+                    if side is .List { items } { for j in 0..items.len() { all.push(items.get(j).clone()) } }
+                }
+                next.push("plugins", .List { items: all })
+                continue
+            }
+            next.push(keys.get(i), values.get(i))
+        }
+    }
+    merge(a, next.finish())
+}
+
+fn from_yaml(doc: yaml.Doc, id: yaml.NodeId) -> std.json.Value fails { Bad } {
+    let at = doc.resolve(id) ?? id
+    let kind = doc.kind(at)
+    if kind is .Map {
+        let out = std.json.object()
+        let key = doc.first_child(at)
+        while key is .Some(k) {
+            let .Some(v) = doc.next_child(at, k) else { break }
+            put(mut out, doc.as_str(k) ?? "", from_yaml(doc, v)?)
+            key = doc.next_child(at, v)
+        }
+        return out.finish()
+    }
+    if kind is .Seq {
+        let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        let next = doc.first_child(at)
+        while next is .Some(v) {
+            items.push(from_yaml(doc, v)?)
+            next = doc.next_child(at, v)
+        }
+        return .List { items }
+    }
+    let text = doc.as_str(at) ?? ""
+    if !(doc.scalar_style(at) is .Plain) { return .Str { value: text.clone() } }
+    if doc.is_null(at) { return .Null }
+    if doc.as_bool(at) is .Some(b) { return .Bool { value: b } }
+    if doc.as_i64(at) is .Some(n) { return .Number { value: std.json.Number { text: "$n" } } }
+    if doc.as_f64(at) is .Some(x) {
+        if std.f64.is_finite(x) { return std.json.Value.from_f64(x) }
+        // JSON has no infinity; as text it still works as "no limit".
+        return .Str { value: if std.f64.is_nan(x) { "NaN" } else if x > 0.0 { "Infinity" } else { "-Infinity" } }
+    }
+    .Str { value: text.clone() }
+}
+
+fn parse_yaml(text: str, path: str) -> std.json.Value fails { Bad } {
+    let doc = try { yaml.parse_with(text, yaml.Options { allow_duplicate_keys: false })? } catch {
+        yaml.Error { line, .. } => fail Bad { why: "YAML Error in $path:\ninvalid YAML at line $line" }
+    }
+    let .Some(root) = doc.root_id() else { return .Null }
+    from_yaml(doc, root)?
+}
+
+fn parse_json(text: str, path: str) -> std.json.Value fails { Bad } {
+    let from: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
+    let body = text[from..text.len()].clone()
+    try { std.json.Value.parse(body)? } catch {
+        std.json.Bad { .. } => fail Bad { why: "JSONError: JSON Error in $path:\nthe file is not valid JSON" }
+    }
+}
+
+fn is_script(path: str) -> bool {
+    for end in [".js", ".cjs", ".mjs", ".ts", ".cts", ".mts"] { if path.ends_with(end) { return true } }
+    false
+}
+
+fn script_error(path: str) -> Bad {
+    Bad { why: "JavaScript and TypeScript configuration files are not supported: $path\nWrite the configuration as JSON or YAML instead, for example in .commitlintrc.json or .commitlintrc.yaml." }
+}
+
+/// `None` when the file is missing or a folder.
+fn read(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.text.from_utf8_lossy(std.sys.Fs.read(path)?)) } catch { std.sys.IoError { .. } => .None }
+}
+
+fn parse_file(path: str, text: str) -> std.json.Value fails { Bad } {
+    if path.ends_with(".json") { parse_json(text, path)? } else { parse_yaml(text, path)? }
+}
+
+fn look_in(dir: str, places: Vec<str>) -> Option<Loaded> needs { std.sys.Fs } fails { Bad } {
+    for place in places {
+        let path = std.path.join(dir, place)
+        let .Some(text) = read(path) else { continue }
+        if cml.text.all_space(text) { continue }
+        if is_script(place) { fail script_error(path) }
+        let value = parse_file(path, text)?
+        if place == "package.json" || place == "package.yaml" { value = value.get("commitlint") ?? std.json.Value.Null }
+        if value is .Null { continue }
+        return .Some(Loaded { path, value })
+    }
+    .None
+}
+
+/// Looks in `cwd` and each folder above it, up to the home folder, then in the user's settings.
+fn search(cwd: str) -> Option<Loaded> needs { std.sys.Fs, std.sys.Env } fails { Bad } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let places: Vec<str> = []
+    for p in PLACES { places.push(p.clone()) }
+    let dir = cwd.clone()
+    while true {
+        let hit = look_in(dir, places)?
+        if hit.is_some() { return hit }
+        let up = std.path.parent(dir) ?? dir.clone()
+        if dir == home || up == dir { break }
+        dir = up
+    }
+    if home.len() == 0 { return .None }
+    look_in(std.path.join(home, "Library/Preferences/commitlint"),
+        ["config", "config.json", "config.yaml", "config.yml", "config.js", "config.ts", "config.cjs", "config.mjs"])?
+}
+
+fn encoded(v: std.json.Value) -> str { std.json.Value.encode(v) }
+
+struct Issues { list: Vec<str> }
+
+fn Issues.wrong(mut i: Issues, path: str, kind: str) {
+    i.list.push("Property \"$path\" has the wrong type - must be $kind")
+}
+
+fn Issues.other(mut i: Issues, path: str, what: str, v: std.json.Value) {
+    i.list.push("\"/$path\" $what. Value: ${encoded(v)}")
+}
+
+const ONE_OF: str = "must match exactly one schema in oneOf"
+
+fn check_rule(mut i: Issues, name: str, v: std.json.Value) {
+    let path = "rules/${name.replace("~", "~0").replace("/", "~1")}"
+    let before = i.list.len()
+    if v is .List { items } {
+        if items.len() < 1 { i.other(path, "must NOT have fewer than 1 items", v) }
+        else if items.len() > 3 { i.other(path, "must NOT have more than 3 items", v) }
+        else {
+            let level = items.get(0).clone()
+            let n = if level is .Number { value } { std.num.parse_f64(value.text) ?? -1.0 } else { -1.0 }
+            if !(level is .Number) { i.wrong("$path/0", "number") }
+            if n != 0.0 && n != 1.0 && n != 2.0 { i.other("$path/0", "must be equal to one of the allowed values", level) }
+            else if items.len() > 1 {
+                let when = items.get(1).clone()
+                let word = if when is .Str { value } { value.clone() } else { "" }
+                if !(when is .Str) { i.wrong("$path/1", "string") }
+                if word != "always" && word != "never" { i.other("$path/1", "must be equal to one of the allowed values", when) }
+            }
+        }
+    } else { i.wrong(path, "array") }
+    if i.list.len() > before {
+        i.other(path, "should be a function", v)
+        i.other(path, ONE_OF, v)
+    }
+}
+
+fn check_property(mut i: Issues, key: str, v: std.json.Value) {
+    if key == "extends" {
+        if v is .Str { return }
+        let good = false
+        if v is .List { items } {
+            good = true
+            for k in 0..items.len() { if good && !(items.get(k) is .Str) { i.wrong("extends/$k", "string"); good = false } }
+        } else { i.wrong(key, "array") }
+        if !good { i.wrong(key, "string"); i.other(key, ONE_OF, v) }
+    } else if key == "parserPreset" {
+        if v is .Str { return }
+        let good = false
+        i.wrong(key, "string")
+        if v is .Object {
+            good = true
+            for k in ["name", "path"] {
+                if find(v, k) is .Some(x) { if good && !(x is .Str) { i.wrong("$key/$k", "string"); good = false } }
+            }
+        } else { i.wrong(key, "object") }
+        if good { i.list.clear(); return }
+        i.other(key, "should be a function", v)
+        i.other(key, ONE_OF, v)
+    } else if key == "helpUrl" || key == "formatter" {
+        if !(v is .Str) { i.wrong(key, "string") }
+    } else if key == "rules" {
+        if v is .Object { keys, values } {
+            for k in 0..keys.len() { if i.list.len() == 0 { check_rule(mut i, keys.get(k), values.get(k)) } }
+        } else { i.wrong(key, "object") }
+    } else if key == "plugins" {
+        if v is .List { items } {
+            for k in 0..items.len() {
+                if i.list.len() > 0 || items.get(k) is .Str { continue }
+                if !(items.get(k) is .Object) {
+                    i.wrong("$key/$k", "string")
+                    i.wrong("$key/$k", "object")
+                    i.other("$key/$k", "must match a schema in anyOf", items.get(k))
+                }
+            }
+        } else { i.wrong(key, "array") }
+    } else if key == "ignores" {
+        if v is .List { items } { if items.len() > 0 { i.other("$key/0", "should be a function", items.get(0)) } } else { i.wrong(key, "array") }
+    } else if key == "defaultIgnores" {
+        if !(v is .Bool) { i.wrong(key, "boolean") }
+    }
+}
+
+/// Checks the shape of a configuration and reports the first bad property, as the original does.
+pub fn check_shape(path: str, v: std.json.Value) fails { Bad } {
+    let i = Issues { list: [] }
+    if v is .Object {
+        for key in ["extends", "parserPreset", "helpUrl", "formatter", "rules", "plugins", "ignores", "defaultIgnores"] {
+            if i.list.len() > 0 { break }
+            if find(v, key) is .Some(x) { check_property(mut i, key, x) }
+        }
+    } else { i.list.push("Config has the wrong type - must be object") }
+    if i.list.len() == 0 { return }
+    let text = "Commitlint configuration in $path is invalid:"
+    for line in i.list { text.push("\n\t- $line.") }
+    fail Bad { why: text }
+}
+
+fn is_builtin_preset(name: str) -> bool {
+    name == "conventional-changelog-conventionalcommits" || name == "conventional-changelog-angular"
+}
+
+/// Turns a preset's name into an object. Built-in presets keep their name as `parserOpts`.
+fn named_preset(name: str, dir: str) -> std.json.Value needs { std.sys.Fs } fails { Bad } {
+    let out = std.json.object()
+    out.push("name", .Str { value: name.clone() })
+    if is_builtin_preset(name) {
+        out.push("parserOpts", .Str { value: name.clone() })
+        return out.finish()
+    }
+    let .Some(path) = resolve(name, dir) else { fail Bad { why: "Cannot find module '$name'" } }
+    if !path.ends_with(".json") { fail Bad { why: "parser presets written in JavaScript are not supported: $path" } }
+    out.push("parserOpts", parse_json(read(path) ?? "", path)?)
+    out.finish()
+}
+
+fn with_preset(config: std.json.Value, dir: str) -> std.json.Value needs { std.sys.Fs } fails { Bad } {
+    let p = config.get("parserPreset") ?? std.json.Value.Null
+    if p is .Str { value } {
+        let one = std.json.object()
+        one.push("parserPreset", named_preset(value, dir)?)
+        return merge(config, one.finish())
+    }
+    config.clone()
+}
+
+fn is_file(path: str) -> bool needs { std.sys.Fs } { read(path).is_some() }
+
+fn with_suffix(path: str) -> Option<str> needs { std.sys.Fs } {
+    for end in ["", ".js", ".json", "/index.js", "/index.json"] {
+        if is_file("$path$end") { return .Some("$path$end") }
+    }
+    .None
+}
+
+/// Where Node would find `id` from `dir`: a file, or a package in a `node_modules` folder above.
+fn resolve(id: str, dir: str) -> Option<str> needs { std.sys.Fs } {
+    if id.starts_with(".") || id.starts_with("/") { return with_suffix(cml.git.absolute(dir, id)) }
+    let at = dir.clone()
+    while true {
+        let base = std.path.join(at, "node_modules/$id")
+        if read("$base/package.json") is .Some(text) {
+            let main = "index.js"
+            let manifest = std.json.Value.parse(text) ?? std.json.Value.Null
+            for key in ["exports", "module", "main"] {
+                if find(manifest, key) is .Some(m) { if m is .Str { value } { main = value.clone(); break } }
+            }
+            return with_suffix(cml.git.absolute(base, main))
+        }
+        if with_suffix(base) is .Some(hit) { return .Some(hit) }
+        let up = std.path.parent(at) ?? at.clone()
+        if up == at { break }
+        at = up
+    }
+    .None
+}
+
+fn package_id(raw: str, prefix: str) -> str {
+    if raw.starts_with("@") { return if raw.contains("/") { raw.clone() } else { "$raw/$prefix" } }
+    if raw.starts_with(".") || raw.starts_with("/") { raw.clone() } else { "$prefix-$raw" }
+}
+
+fn builtin(id: str) -> Option<str> {
+    if id == "@commitlint/config-conventional" { .Some(CONVENTIONAL.clone()) }
+    else if id == "@commitlint/config-angular" { .Some(ANGULAR.clone()) }
+    else { .None }
+}
+
+fn names(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Str { value } { if value.len() > 0 { out.push(value.clone()) } }
+    if v is .List { items } { for i in 0..items.len() { if items.get(i) is .Str { value } { out.push(value.clone()) } } }
+    out
+}
+
+/// Adds what `config` extends to `all`, deepest first, so later entries win.
+fn collect(config: std.json.Value, dir: str, depth: u64, mut all: Vec<std.json.Value>) needs { std.sys.Fs } fails { Bad } {
+    if depth > 50 { fail Bad { why: "the configurations extend each other without end" } }
+    for raw in names(config.get("extends") ?? std.json.Value.Null) {
+        let id = package_id(raw, "commitlint-config")
+        let next = dir.clone()
+        let c = std.json.Value.Null
+        if builtin(id) is .Some(text) { c = parse_json(text, id)? } else {
+            let hit = resolve(id, dir)
+            if hit.is_none() {
+                let old = package_id(raw, "conventional-changelog-lint-config")
+                hit = resolve(old, dir)
+                if hit.is_none() { fail Bad { why: "Cannot find module \"$old\" from \"$dir\"" } }
+            }
+            let path = hit ?? ""
+            if !path.ends_with(".json") { fail script_error(path) }
+            c = parse_json(read(path) ?? "", path)?
+            next = std.path.parent(path) ?? dir.clone()
+        }
+        c = with_preset(c, next)?
+        collect(c, next, depth + 1, mut all)?
+        all.push(c)
+    }
+}
+
+pub struct Request {
+    pub cwd: str
+    /// `--config`; empty searches for a file.
+    pub file: str = ""
+    pub extends: Vec<str> = []
+    pub parser_preset: Option<str> = .None
+    pub default_config: bool = false
+}
+
+pub struct Config {
+    /// The merged configuration as one JSON value.
+    pub value: std.json.Value
+    pub options: cml.parse.Options
+    pub default_ignores: bool
+    pub help_url: str
+    pub formatter: str
+}
+
+fn strings(v: Vec<str>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for s in v { items.push(.Str { value: s.clone() }) }
+    .List { items }
+}
+
+pub fn has_rules(v: std.json.Value) -> bool {
+    if find(v, "rules") is .Some(r) { if r is .Object { keys, .. } { return keys.len() > 0 } }
+    false
+}
+
+fn combine(base: std.json.Value, extends: Vec<str>, r: Request, dir: str) -> std.json.Value needs { std.sys.Fs } fails { Bad } {
+    let seed = std.json.object()
+    if extends.len() > 0 { seed.push("extends", strings(extends)) }
+    if r.parser_preset is .Some(p) { seed.push("parserPreset", .Str { value: p.clone() }) }
+    let config = with_preset(merge(base, seed.finish()), dir)?
+    let all: Vec<std.json.Value> = []
+    collect(config, dir, 0, mut all)?
+    let list = names(config.get("extends") ?? std.json.Value.Null)
+    all.push(config)
+    let first = std.json.object()
+    first.push("extends", strings(list))
+    let out = first.finish()
+    for c in all { out = merge_config(out, c) }
+    out
+}
+
+pub fn load(r: Request) -> Config needs { std.sys.Fs, std.sys.Env } fails { Bad } {
+    let found: Option<Loaded> = .None
+    if r.file.len() > 0 {
+        let path = cml.git.absolute(r.cwd, r.file)
+        let .Some(text) = read(path) else { fail Bad { why: "ENOENT: no such file or directory, open '$path'" } }
+        if is_script(path) { fail script_error(path) }
+        if !cml.text.all_space(text) {
+            let value = parse_file(path, text)?
+            let name = std.path.file_name(path) ?? ""
+            if name == "package.json" || name == "package.yaml" { value = value.get("commitlint") ?? std.json.Value.Null }
+            found = .Some(Loaded { path, value })
+        }
+    } else { found = search(r.cwd)? }
+    let dir = r.cwd.clone()
+    let base = std.json.object().finish()
+    if found is .Some(f) {
+        check_shape(f.path, f.value)?
+        dir = std.path.parent(f.path) ?? dir
+        base = f.value.clone()
+    }
+    let value = combine(base, r.extends, r, dir)?
+    if r.default_config && !has_rules(value) {
+        let extends: Vec<str> = ["@commitlint/config-conventional"]
+        for e in r.extends { extends.push(e.clone()) }
+        value = combine(base, extends, r, dir)?
+    }
+    if find(value, "plugins") is .Some(p) {
+        if p is .List { items } { if items.len() > 0 { fail Bad { why: "plugins are not supported: ${encoded(p)}" } } }
+    }
+    let options = parser_options(value.get("parserPreset") ?? std.json.Value.Null)?
+    let default_ignores = if find(value, "defaultIgnores") is .Some(d) { if d is .Bool { value: b } { b } else { true } } else { true }
+    let help_url = if find(value, "helpUrl") is .Some(h) { if h is .Str { value: u } { u.clone() } else { HELP_URL.clone() } } else { HELP_URL.clone() }
+    let formatter = names(find(value, "formatter") ?? std.json.Value.Null)
+    if formatter.len() == 0 { formatter.push("@commitlint/format") }
+    Config { options, default_ignores, help_url, formatter: formatter[0].clone(), value }
+}
+
+/// A word or a list of words.
+fn word_list(opts: std.json.Value, key: str, fallback: Vec<str>) -> Vec<str> {
+    if find(opts, key) is .Some(v) { names(v) } else { fallback.clone() }
+}
+
+fn pattern(opts: std.json.Value, key: str) -> Option<regex.PcreMatcher> fails { Bad } {
+    if find(opts, key) is .Some(v) {
+        if v is .Str { value } {
+            return try { .Some(regex.compile_pcre_with(value, regex.PcreOptions {})?) } catch {
+                regex.Refused { .. } => fail Bad { why: "Invalid regular expression: /$value/" }
+            }
+        }
+        if !(v is .Null) { fail Bad { why: "parserOpts.$key must be a string" } }
+    }
+    .None
+}
+
+/// The parser settings for a merged `parserPreset`.
+fn parser_options(preset: std.json.Value) -> cml.parse.Options fails { Bad } {
+    let o = cml.parse.Options {}
+    let opts = preset.get("parserOpts") ?? std.json.Value.Null
+    if find(opts, "parserOpts") is .Some(inner) { if inner is .Object { opts = merge(inner, opts) } }
+    if opts is .Str { value } {
+        if value == "conventional-changelog-conventionalcommits" {
+            o.header = .Bang
+            o.notes = ["BREAKING CHANGE", "BREAKING-CHANGE"]
+        }
+        return o
+    }
+    if !(opts is .Object) { return o }
+    if find(opts, "mergePattern") is .Some(m) { if !(m is .Null) { fail Bad { why: "parserOpts.mergePattern is not supported" } } }
+    if find(opts, "fieldPattern") is .Some(m) { if !(m is .Null) { fail Bad { why: "parserOpts.fieldPattern is not supported" } } }
+    let header = opts.get("headerPattern") ?? std.json.Value.Null
+    let own = if header is .Str { value } { value == "builtin:angular" } else { false }
+    if own { o.header = .WordBang } else { o.header_pattern = pattern(opts, "headerPattern")? }
+    o.breaking_pattern = pattern(opts, "breakingHeaderPattern")?
+    o.fields = word_list(opts, "headerCorrespondence", o.fields)
+    o.notes = word_list(opts, "noteKeywords", o.notes)
+    o.prefixes = word_list(opts, "issuePrefixes", o.prefixes)
+    o.actions = word_list(opts, "referenceActions", o.actions)
+    if find(opts, "issuePrefixesCaseSensitive") is .Some(b) { if b is .Bool { value } { o.prefixes_case_sensitive = value } }
+    o
+}
+
+/// Reads the rules out of the merged configuration, with the original's complaints about bad ones.
+/// They only matter once a message is checked, so this is separate from `load`.
+pub fn rules(value: std.json.Value) -> Vec<cml.rules.Rule> fails { Bad } {
+    let out: Vec<cml.rules.Rule> = []
+    let all = value.get("rules") ?? std.json.Value.Null
+    let bad: Vec<str> = []
+    let unknown: Vec<str> = []
+    if all is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let name = keys.get(i).clone()
+            let v = values.get(i).clone()
+            if !known_rule(name) { unknown.push(name); continue }
+            let n: u64 = if v is .List { items } { items.len() } else {
+                bad.push("config for rule $name must be array, received ${encoded(v)}")
+                continue
+            }
+            let first = v.at(0) ?? std.json.Value.Null
+            let level = if first is .Number { value } { std.num.parse_f64(value.text) ?? -1.0 } else { -1.0 }
+            if level == 0.0 && n == 1 { continue }
+            if !(first is .Number) { bad.push("level for rule $name must be number, received ${encoded(first)}"); continue }
+            if n < 2 || n > 3 {
+                bad.push("config for rule $name must be 2 or 3 items long, received [ ${inspect(v)} ] of length $n")
+                continue
+            }
+            if level < 0.0 || level > 2.0 { bad.push("level for rule $name must be between 0 and 2, received ${encoded(first)}"); continue }
+            let when = v.at(1) ?? std.json.Value.Null
+            let word = if when is .Str { value } { value.clone() } else { "" }
+            if word != "always" && word != "never" {
+                bad.push("condition for rule $name must be \"always\" or \"never\", received '$word'")
+                continue
+            }
+            if level == 0.0 { continue }
+            let setting: Option<std.json.Value> = if n == 3 { .Some(v.at(2) ?? std.json.Value.Null) } else { .None }
+            out.push(cml.rules.Rule { name, level: if level == 1.0 { 1 } else { 2 }, never: word == "never", value: setting })
+        }
+    }
+    if unknown.len() > 0 {
+        let known: Vec<str> = []
+        for n in cml.rules.NAMES { known.push(n.clone()) }
+        fail Bad { why: "Found rules without implementation: ${std.text.join(unknown, ", ")}.\nSupported rules are: ${std.text.join(known, ", ")}." }
+    }
+    if bad.len() > 0 { fail Bad { why: std.text.join(bad, "\n") } }
+    out
+}
+
+/// The items of a short list the way Node prints them.
+fn inspect(v: std.json.Value) -> str {
+    let out = ""
+    if v is .List { items } {
+        for i in 0..items.len() {
+            if i > 0 { out.push(", ") }
+            if items.get(i) is .Str { value } { out.push("'$value'") } else { out.push(encoded(items.get(i))) }
+        }
+    }
+    out
+}
+
+/// The merged configuration for `--print-config`.
+pub fn describe(c: Config) -> str {
+    let out = std.json.object()
+    out.push("extends", c.value.get("extends") ?? std.json.Value.Null)
+    out.push("formatter", .Str { value: c.formatter.clone() })
+    if find(c.value, "parserPreset") is .Some(p) { out.push("parserPreset", p) }
+    if find(c.value, "defaultIgnores") is .Some(d) { out.push("defaultIgnores", d) }
+    out.push("plugins", std.json.object().finish())
+    out.push("rules", c.value.get("rules") ?? std.json.object().finish())
+    out.push("helpUrl", .Str { value: c.help_url.clone() })
+    encoded(out.finish())
+}
