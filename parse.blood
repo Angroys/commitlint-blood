@@ -1,0 +1,374 @@
+/// Splits a commit message into header, body and footer the way conventional-commits-parser does,
+/// with the header patterns of the two presets the original installs (both MIT, see LICENSE).
+namespace cml.parse
+
+const SCISSOR: str = "------------------------ >8 ------------------------"
+
+/// Which header pattern reads type, scope and subject.
+@derive(Copy, Eq)
+pub enum Header {
+    /// `type(scope): subject`, the parser's default.
+    Plain
+    /// Also accepts `type(scope)!: subject`.
+    Bang
+    /// Like `Bang`, but the type is made of word characters only.
+    WordBang
+}
+
+pub struct Options {
+    pub header: Header = .Plain
+    /// Patterns written as text in the configuration; they replace `header`.
+    pub header_pattern: Option<regex.PcreMatcher> = .None
+    pub breaking_pattern: Option<regex.PcreMatcher> = .None
+    pub fields: Vec<str> = ["type", "scope", "subject"]
+    pub notes: Vec<str> = ["BREAKING CHANGE"]
+    pub prefixes: Vec<str> = ["#"]
+    pub prefixes_case_sensitive: bool = false
+    pub actions: Vec<str> = ["close", "closes", "closed", "fix", "fixes", "fixed", "resolve", "resolves", "resolved"]
+    /// Lines starting with this are dropped; empty keeps every line.
+    pub comment: str = ""
+}
+
+/// `None` is JavaScript's `null`: the part is missing.
+pub struct Commit {
+    pub raw: str
+    pub header: Option<str> = .None
+    pub kind: Option<str> = .None
+    pub scope: Option<str> = .None
+    pub subject: Option<str> = .None
+    pub body: Option<str> = .None
+    pub footer: Option<str> = .None
+    pub has_reference: bool = false
+}
+
+pub struct Parts { pub kind: str, pub scope: str, pub subject: str }
+
+@derive(Copy, Eq)
+pub enum Kind { Any, Word, Unicode }
+
+fn kind_end(h: str, kind: Kind) -> u64 {
+    let at: u64 = 0
+    while at < h.len() {
+        let d = std.text.decode_char(h, at)
+        let c: u32 = d.c
+        let keep = if kind is .Any { !cml.text.is_space(c) && c != ':' && c != '(' && c != ')' && c != '!' }
+            else if kind is .Word { c < 128 && cml.text.is_word(c.to_u8()) }
+            else { c == '_' || cml.text.is_lmn(c) }
+        if !keep { break }
+        at += d.len
+    }
+    at
+}
+
+/// `!: ` or `: ` at `at`: where the subject starts.
+fn colon(h: str, at: u64, bang: bool, need_bang: bool) -> Option<u64> {
+    let i = at
+    if bang && i < h.len() && h.byte(i) == '!' { i += 1 } else if need_bang { return .None }
+    if i + 1 < h.len() && h.byte(i) == ':' && h.byte(i + 1) == ' ' { .Some(i + 2) } else { .None }
+}
+
+/// `^(TYPE*)(?:\((.*)\))?!?: (.*)$`
+pub fn split_header(h: str, kind: Kind, bang: bool, need_bang: bool) -> Option<Parts> {
+    if cml.text.has_line_end(h) { return .None }
+    let end = kind_end(h, kind)
+    if colon(h, end, bang, need_bang) is .Some(s) {
+        return .Some(Parts { kind: h[0..end].clone(), scope: "", subject: h[s..h.len()].clone() })
+    }
+    if end >= h.len() || h.byte(end) != '(' { return .None }
+    // The scope is greedy, so the last closing bracket that fits wins.
+    let i = h.len()
+    while i > end + 1 {
+        i -= 1
+        if h.byte(i) != ')' { continue }
+        if colon(h, i + 1, bang, need_bang) is .Some(s) {
+            return .Some(Parts { kind: h[0..end].clone(), scope: h[end + 1..i].clone(), subject: h[s..h.len()].clone() })
+        }
+    }
+    .None
+}
+
+fn some(s: str) -> Option<str> { if s.len() == 0 { .None } else { .Some(s.clone()) } }
+
+fn set_field(mut c: Commit, name: str, value: Option<str>) {
+    if name == "type" { c.kind = value.clone() }
+    else if name == "scope" { c.scope = value.clone() }
+    else if name == "subject" { c.subject = value.clone() }
+}
+
+fn try_pattern(mut c: Commit, h: str, m: regex.PcreMatcher, fields: Vec<str>) -> bool {
+    let bytes: [u8] = h
+    let .Some(caps) = m.captures_at(bytes, 0) else { return false }
+    let any_name = false
+    for n in m.capture_names() { if n.len() > 0 { any_name = true } }
+    for i in 0..fields.len() {
+        let at: Option<u64> = if any_name {
+            match m.capture_index(fields[i]) { .Some(k) => .Some(k.to_u64()), .None => .None }
+        } else { .Some(i + 1) }
+        let value: Option<str> = .None
+        if at is .Some(k) {
+            if k < caps.len() && caps[k] is .Some(span) { value = some(std.text.from_utf8_lossy(bytes[span.lo..span.hi])) }
+        }
+        set_field(mut c, fields[i], value)
+    }
+    true
+}
+
+fn read_header(mut c: Commit, h: str, o: Options) {
+    if o.breaking_pattern is .Some(m) { if try_pattern(mut c, h, m, o.fields) { return } }
+    if o.header_pattern is .Some(m) {
+        let _ = try_pattern(mut c, h, m, o.fields)
+        return
+    }
+    let parts = match o.header {
+        .Plain => split_header(h, .Any, false, false)
+        .Bang => split_header(h, .Any, true, false)
+        .WordBang => {
+            let p = split_header(h, .Word, true, false)
+            let typed = if p is .Some(x) { x.kind.len() > 0 } else { false }
+            if !typed && !std.text.is_ascii(h) {
+                let wide = split_header(h, .Unicode, true, false)
+                let better = if wide is .Some(x) { x.kind.len() > 0 } else { false }
+                if better { p = wide }
+            }
+            p
+        }
+    }
+    if parts is .Some(p) {
+        for i in 0..o.fields.len() {
+            let v = if i == 0 { some(p.kind) } else if i == 1 { some(p.scope) } else if i == 2 { some(p.subject) } else { some("") }
+            set_field(mut c, o.fields[i], v)
+        }
+    }
+}
+
+/// `^(?:\*\s+)?(KEYWORD):`
+fn is_note(line: str, keywords: Vec<str>) -> bool {
+    let starts: Vec<u64> = [0]
+    if line.starts_with("*") {
+        let rest = cml.text.trim_start(line[1..line.len()])
+        let at = line.len() - rest.len()
+        if at > 1 { starts.push(at) }
+    }
+    for at in starts {
+        for k in keywords {
+            let word = cml.text.trim(k)
+            if word.len() == 0 { continue }
+            let end = at + word.len()
+            if end < line.len() && line.byte(end) == ':' && cml.text.at_ci(line, at, word) { return true }
+        }
+    }
+    false
+}
+
+fn space_at(s: str, at: u64) -> u64 {
+    if at >= s.len() { return 0 }
+    let d = std.text.decode_char(s, at)
+    if cml.text.is_space(d.c) { d.len } else { 0 }
+}
+
+fn text_at(s: str, at: u64) -> bool { at < s.len() && !cml.text.is_line_end(std.text.decode_char(s, at).c) }
+
+/// A git trailer: `^(?:BREAKING CHANGE|[\w-]+)(?::\s+|\s+(?:PREFIX)).+`
+fn is_trailer(line: str, prefixes: Vec<str>) -> bool {
+    let ends: Vec<u64> = []
+    if cml.text.at_ci(line, 0, "BREAKING CHANGE") { ends.push(15) }
+    let w: u64 = 0
+    while w < line.len() && (cml.text.is_word(line.byte(w)) || line.byte(w) == '-') { w += 1 }
+    if w > 0 { ends.push(w) }
+    for end in ends {
+        if end < line.len() && line.byte(end) == ':' {
+            let i = end + 1
+            while space_at(line, i) > 0 {
+                i += space_at(line, i)
+                if text_at(line, i) { return true }
+            }
+        }
+        let i = end
+        while space_at(line, i) > 0 {
+            i += space_at(line, i)
+            for p in prefixes {
+                let q = cml.text.trim(p)
+                if cml.text.at_ci(line, i, q) && text_at(line, i + q.len()) { return true }
+            }
+        }
+    }
+    false
+}
+
+fn is_repo_char(b: u8) -> bool { cml.text.is_word(b) || b == '-' || b == '.' || b == '/' }
+
+/// The original gives up on a stretch of text that holds a web address.
+fn has_url(s: str) -> bool {
+    let at: u64 = 0
+    while at < s.len() {
+        let i = s.find_from("http", at) ?? s.len()
+        if i >= s.len() { return false }
+        at = i + 4
+        if i > 0 && cml.text.is_word(s.byte(i - 1)) { continue }
+        let p = i + 4
+        if p < s.len() && s.byte(p) == 's' { p += 1 }
+        if !s.matches_at(p, "://") { continue }
+        p += 3
+        while p < s.len() {
+            let b = s.byte(p)
+            if cml.text.is_word(b) { return true }
+            if !"-@:%+.~#?&/=".contains(std.text.from_scalar(b.to_u32())) { break }
+            p += 1
+        }
+    }
+    false
+}
+
+/// Whether an issue number with a digit in it follows the prefix that ends at `at`.
+fn issue_after(s: str, at: u64) -> bool {
+    let i = at
+    let digit = false
+    while i < s.len() && (cml.text.is_word(s.byte(i)) || s.byte(i) == '-') {
+        if std.text.is_ascii_digit(s.byte(i)) { digit = true }
+        i += 1
+    }
+    if !digit { return false }
+    if i == s.len() || space_at(s, i) > 0 { return true }
+    let b = s.byte(i)
+    b == ',' || b == ';' || b == '.' || b == ')' || b == ']'
+}
+
+fn prefix_issue(s: str, at: u64, o: Options) -> bool {
+    for p in o.prefixes {
+        let q = cml.text.trim(p)
+        let hit = if o.prefixes_case_sensitive { s.matches_at(at, q) } else { cml.text.at_ci(s, at, q) }
+        if hit && issue_after(s, at + q.len()) { return true }
+    }
+    false
+}
+
+fn mentions_issue(s: str, o: Options) -> bool {
+    if o.prefixes.len() == 0 || has_url(s) { return false }
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        if at == 0 || !is_repo_char(s.byte(at - 1)) {
+            let end = at
+            while end < s.len() && is_repo_char(s.byte(end)) { end += 1 }
+            if end > at && prefix_issue(s, end, o) { return true }
+            if prefix_issue(s, at, o) { return true }
+        }
+        if cml.text.is_line_end(d.c) { return false }
+        at += d.len
+    }
+    false
+}
+
+/// The longest-listed action word at `at`, as a whole word.
+fn whole_action(s: str, at: u64, o: Options) -> bool {
+    if at > 0 && cml.text.is_word(s.byte(at - 1)) { return false }
+    for a in o.actions {
+        let end = at + a.len()
+        if a.len() > 0 && cml.text.at_ci(s, at, a) && (end == s.len() || !cml.text.is_word(s.byte(end))) { return true }
+    }
+    false
+}
+
+/// `(ACTION):?\s+` at `at`: where the text after it starts.
+fn action_text(s: str, at: u64, trailer: bool, o: Options) -> Option<u64> {
+    if at > 0 && cml.text.is_word(s.byte(at - 1)) { return .None }
+    for a in o.actions {
+        if a.len() == 0 || !cml.text.at_ci(s, at, a) { continue }
+        let i = at + a.len()
+        if trailer && i < s.len() && s.byte(i) == ':' { i += 1 }
+        let from = i
+        while space_at(s, i) > 0 { i += space_at(s, i) }
+        if i > from { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether the line refers to an issue. Text is split at action words such as `fixes`, because a
+/// web address hides references only in its own part.
+fn has_reference(s: str, trailer: bool, o: Options) -> bool {
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        if !std.text.is_char_boundary(s, at) { at += 1; continue }
+        let .Some(text) = action_text(s, at, trailer, o) else { at += 1; continue }
+        let end = text
+        while end < s.len() && !(std.text.is_char_boundary(s, end) && whole_action(s, end, o)) { end += 1 }
+        if mentions_issue(s[from..at], o) || mentions_issue(s[text..end], o) { return true }
+        from = end
+        at = end
+    }
+    mentions_issue(s[from..s.len()], o)
+}
+
+
+
+fn is_gpg(line: str) -> bool { cml.text.trim_start(line).starts_with("gpg:") }
+
+pub fn parse(message: str, o: Options) -> Commit {
+    let c = Commit { raw: message.clone() }
+    let lines: Vec<str> = []
+    let cut = "${o.comment} $SCISSOR"
+    for line in cml.text.lines(cml.text.trim_newlines(message)) {
+        if o.comment.len() > 0 {
+            if line == cut { break }
+            if line.starts_with(o.comment) { continue }
+        }
+        if !is_gpg(line) { lines.push(line.clone()) }
+    }
+    if lines.len() == 0 { return c }
+    if lines[0].len() > 0 {
+        let h = lines[0].clone()
+        read_header(mut c, h, o)
+        c.has_reference = has_reference(h, false, o)
+        c.header = .Some(move h)
+    }
+    let in_body = true
+    let in_note = false
+    // Joined at the end, so a long body stays linear.
+    let body = std.bytes.Bytes.new()
+    let footer = std.bytes.Bytes.new()
+    let has_body = false
+    let has_footer = false
+    for i in 1..lines.len() {
+        let line = lines[i]
+        let to_body = false
+        if is_note(line, o.notes) {
+            in_note = true
+            in_body = false
+        } else {
+            let trailer = is_trailer(line, o.prefixes)
+            if !c.has_reference { c.has_reference = has_reference(line, trailer, o) }
+            if in_note { if trailer { in_note = false } }
+            else if in_body && !trailer { to_body = true }
+            else { in_body = false }
+        }
+        if to_body {
+            has_body = true
+            if body.len() > 0 { body.push_byte('\n') }
+            body.push_str(line)
+        } else {
+            has_footer = true
+            if footer.len() > 0 { footer.push_byte('\n') }
+            footer.push_str(line)
+        }
+    }
+    if has_body { c.body = .Some(cml.text.trim_newlines(body.to_str() ?? "")) }
+    if has_footer { c.footer = .Some(cml.text.trim_newlines(footer.to_str() ?? "")) }
+    c
+}
+
+/// The message as reported to the user: without comment lines and trailing space.
+pub fn shown(message: str, comment: str) -> str {
+    if comment.len() == 0 { return cml.text.trim_end(message) }
+    let cut = "$comment $SCISSOR"
+    let out = std.bytes.Bytes.new()
+    let first = true
+    for line in message.split("\n") {
+        if line.starts_with(cut) { break }
+        if line.starts_with(comment) { continue }
+        if !first { out.push_byte('\n') }
+        first = false
+        out.push_str(line)
+    }
+    cml.text.trim_end(out.to_str() ?? "")
+}

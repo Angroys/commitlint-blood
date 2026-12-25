@@ -1,0 +1,59 @@
+/// The report, laid out like the original's.
+namespace cml.format
+
+pub struct Problem { pub level: u64, pub name: str, pub message: str }
+
+pub struct Result {
+    pub input: str
+    pub errors: Vec<Problem> = []
+    pub warnings: Vec<Problem> = []
+}
+
+pub struct Style {
+    pub color: bool = false
+    pub verbose: bool = false
+    pub legacy: bool = false
+    pub help_url: str = ""
+}
+
+fn paint(s: str, open: u64, close: u64, on: bool) -> str { if on { "\u{1b}[${open}m$s\u{1b}[${close}m" } else { s.clone() } }
+fn gray(s: str, on: bool) -> str { paint(s, 90, 39, on) }
+fn bold(s: str, on: bool) -> str { paint(s, 1, 22, on) }
+
+fn put(mut out: std.bytes.Bytes, mut any: bool, line: str) {
+    if any { out.push_byte('\n') }
+    any = true
+    out.push_str(line)
+}
+
+fn problem(p: Problem, on: bool) -> str {
+    let sign = if p.level == 2 { paint("✖", 31, 39, on) } else { paint("⚠", 33, 39, on) }
+    "$sign   ${p.message} ${gray("[${p.name}]", on)}"
+}
+
+pub fn report(results: Vec<Result>, style: Style) -> str {
+    let out = std.bytes.Bytes.new()
+    let any = false
+    let on = style.color
+    for r in results {
+        let bad = r.errors.len() + r.warnings.len() > 0
+        if r.input.len() == 0 { put(mut out, mut any, "") }
+        else if bad || style.verbose {
+            let sign = gray("⧗", on)
+            let input = bold(r.input, on)
+            put(mut out, mut any, if style.legacy { "$sign   input: $input" } else { "$sign   --- input ---\n$input" })
+        }
+        for p in r.errors { put(mut out, mut any, problem(p, on)) }
+        for p in r.warnings { put(mut out, mut any, problem(p, on)) }
+        if bad { put(mut out, mut any, "") }
+        if bad || style.verbose {
+            let sign = if r.errors.len() > 0 { paint("✖", 31, 39, on) } else if bad { paint("⚠", 33, 39, on) } else { paint("✔", 32, 39, on) }
+            put(mut out, mut any, bold("$sign   found ${r.errors.len()} problems, ${r.warnings.len()} warnings", on))
+        }
+        if bad {
+            if style.help_url.len() > 0 { put(mut out, mut any, "ⓘ   Get help: ${style.help_url}") }
+            put(mut out, mut any, "")
+        }
+    }
+    out.to_str() ?? ""
+}

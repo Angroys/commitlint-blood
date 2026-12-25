@@ -1,0 +1,193 @@
+/// The command line, read the way the original's option library reads it.
+namespace cml.args
+
+pub const VERSION: str = "0.1.0"
+
+pub struct Flags {
+    pub color: Option<bool> = .None
+    pub config: str = ""
+    pub default_config: bool = false
+    pub print_config: Option<str> = .None
+    pub cwd: str = ""
+    pub edit: Option<str> = .None
+    pub env: str = ""
+    pub extends: Vec<str> = []
+    pub help_url: str = ""
+    pub from: Option<str> = .None
+    pub to: Option<str> = .None
+    pub from_last_tag: Option<bool> = .None
+    pub git_log_args: str = ""
+    pub last: Option<bool> = .None
+    pub format: str = ""
+    pub parser_preset: Option<str> = .None
+    pub paths: Vec<str> = []
+    pub quiet: bool = false
+    pub verbose: bool = false
+    pub legacy: bool = false
+    pub strict: bool = false
+    pub help: bool = false
+    pub version: bool = false
+}
+
+pub struct Usage { pub why: str }
+
+@derive(Copy, Eq)
+enum Shape { Switch, Text, Many }
+
+struct Known { name: str, short: str, shape: Shape }
+
+const KNOWN: [Known; 23] = [
+    Known { name: "color", short: "c", shape: .Switch }, Known { name: "config", short: "g", shape: .Text },
+    Known { name: "default-config", short: "", shape: .Switch }, Known { name: "print-config", short: "", shape: .Text },
+    Known { name: "cwd", short: "d", shape: .Text }, Known { name: "edit", short: "e", shape: .Text },
+    Known { name: "env", short: "E", shape: .Text }, Known { name: "extends", short: "x", shape: .Many },
+    Known { name: "help-url", short: "H", shape: .Text }, Known { name: "from", short: "f", shape: .Text },
+    Known { name: "from-last-tag", short: "", shape: .Switch }, Known { name: "git-log-args", short: "", shape: .Text },
+    Known { name: "last", short: "l", shape: .Switch }, Known { name: "format", short: "o", shape: .Text },
+    Known { name: "parser-preset", short: "p", shape: .Text }, Known { name: "path", short: "", shape: .Many },
+    Known { name: "quiet", short: "q", shape: .Switch }, Known { name: "to", short: "t", shape: .Text },
+    Known { name: "verbose", short: "V", shape: .Switch }, Known { name: "legacy-output", short: "", shape: .Switch },
+    Known { name: "strict", short: "s", shape: .Switch }, Known { name: "help", short: "h", shape: .Switch },
+    Known { name: "version", short: "v", shape: .Switch }
+]
+
+/// `helpUrl` is another way to write `help-url`.
+fn camel(name: str) -> str {
+    let out = ""
+    let up = false
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '-' { up = true; continue }
+        let c = if up { std.text.ascii_upper(b) } else { b }
+        out.push_scalar(c.to_u32())
+        up = false
+    }
+    out
+}
+
+fn lookup(name: str) -> Option<Known> {
+    for k in KNOWN { if name.len() > 0 && (k.name == name || k.short == name || camel(k.name) == name) { return .Some(k.clone()) } }
+    .None
+}
+
+fn switch(mut f: Flags, name: str, on: bool) {
+    if name == "color" { f.color = .Some(on) }
+    else if name == "default-config" { f.default_config = on }
+    else if name == "from-last-tag" { f.from_last_tag = .Some(on) }
+    else if name == "last" { f.last = .Some(on) }
+    else if name == "quiet" { f.quiet = on }
+    else if name == "verbose" { f.verbose = on }
+    else if name == "legacy-output" { f.legacy = on }
+    else if name == "strict" { f.strict = on }
+    else if name == "help" { f.help = on }
+    else if name == "version" { f.version = on }
+}
+
+fn text(mut f: Flags, name: str, v: str) {
+    if name == "config" { f.config = v.clone() }
+    else if name == "print-config" { f.print_config = .Some(v.clone()) }
+    else if name == "cwd" { f.cwd = v.clone() }
+    else if name == "edit" { f.edit = .Some(v.clone()) }
+    else if name == "env" { f.env = v.clone() }
+    else if name == "help-url" { f.help_url = v.clone() }
+    else if name == "from" { f.from = .Some(v.clone()) }
+    else if name == "to" { f.to = .Some(v.clone()) }
+    else if name == "git-log-args" { f.git_log_args = v.clone() }
+    else if name == "format" { f.format = v.clone() }
+    else if name == "parser-preset" { f.parser_preset = .Some(v.clone()) }
+    else if name == "extends" { f.extends.push(v.clone()) }
+    else if name == "path" { f.paths.push(v.clone()) }
+}
+
+fn is_flag(s: str) -> bool { s.len() > 1 && s.byte(0) == '-' && !std.text.is_ascii_digit(s.byte(1)) }
+
+pub fn parse(args: Vec<str>) -> Flags fails { Usage } {
+    let f = Flags {}
+    let unknown: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--" {
+            while i < args.len() { unknown.push(args[i].clone()); i += 1 }
+            break
+        }
+        if !is_flag(a) { unknown.push(a); continue }
+        let long = a.starts_with("--")
+        let body = a[if long { 2 } else { 1 }..a.len()].clone()
+        let eq = body.find("=") ?? body.len()
+        let name = body[0..eq].clone()
+        let value: Option<str> = if eq < body.len() { .Some(body[eq + 1..body.len()].clone()) } else { .None }
+        if long && value.is_none() && name.starts_with("no-") {
+            if lookup(name[3..name.len()]) is .Some(k) { if k.shape is .Switch { switch(mut f, k.name, false); continue } }
+        }
+        if !long && name.len() > 1 {
+            // `-Vq` is `-V -q`; only the last letter can take a value.
+            for j in 0..name.len() - 1 {
+                if !std.text.is_char_boundary(name, j) || !std.text.is_char_boundary(name, j + 1) { continue }
+                let one = name[j..j + 1].clone()
+                if lookup(one) is .Some(k) { if k.shape is .Switch { switch(mut f, k.name, true) } else { text(mut f, k.name, "") } }
+                else { unknown.push(one) }
+            }
+            let last = std.text.char_start_before(name, name.len())
+            name = name[last..name.len()].clone()
+        }
+        let .Some(k) = lookup(name) else { unknown.push(name); continue }
+        if k.shape is .Switch {
+            let on = true
+            if value is .Some(v) { on = v == "true" }
+            else if i < args.len() && (args[i] == "true" || args[i] == "false") { on = args[i] == "true"; i += 1 }
+            switch(mut f, k.name, on)
+        } else if value is .Some(v) { text(mut f, k.name, v) }
+        else if k.shape is .Text {
+            if i < args.len() && !is_flag(args[i]) { text(mut f, k.name, args[i]); i += 1 } else { text(mut f, k.name, "") }
+        } else {
+            while i < args.len() && !is_flag(args[i]) { text(mut f, k.name, args[i]); i += 1 }
+        }
+    }
+    if f.help || f.version { return f }
+    if f.print_config is .Some(p) {
+        if p != "" && p != "text" && p != "json" {
+            fail Usage { why: "Invalid values:\n  Argument: print-config, Given: \"$p\", Choices: \"\", \"text\", \"json\"" }
+        }
+    }
+    if unknown.len() > 0 {
+        let once: Vec<str> = []
+        for u in unknown { if !once.contains(u) { once.push(u.clone()) } }
+        unknown = once
+        fail Usage { why: "Unknown argument${if unknown.len() > 1 { "s" } else { "" }}: ${std.text.join(unknown, ", ")}" }
+    }
+    f
+}
+
+pub const HELP: str = r#"commitlint-blood 0.1.0 - Lint your commit messages
+
+[input] reads from stdin if --edit, --env, --from and --to are omitted
+
+Options:
+  -c, --color           toggle colored output  [boolean] [default: true]
+  -g, --config          path to the config file (JSON or YAML)  [string]
+      --default-config  use built-in default config (@commitlint/config-conventional) when no rules are found  [boolean]
+      --print-config    print resolved config  [string] [choices: "", "text", "json"]
+  -d, --cwd             directory to execute in  [string] [default: (Working Directory)]
+  -e, --edit            read last commit message from the specified file or fallbacks to ./.git/COMMIT_EDITMSG  [string]
+  -E, --env             check message in the file at path given by environment variable value  [string]
+  -x, --extends         array of shareable configurations to extend  [array]
+  -H, --help-url        help url in error message  [string]
+  -f, --from            lower end of the commit range to lint; applies if edit=false  [string]
+      --from-last-tag   uses the last tag as the lower end of the commit range to lint; applies if edit=false and from is not set  [boolean]
+      --git-log-args    additional git log arguments as space separated string, example '--first-parent --cherry-pick'  [string]
+  -l, --last            just analyze the last commit; applies if edit=false  [boolean]
+  -o, --format          output format of the results (only @commitlint/format)  [string]
+  -p, --parser-preset   configuration preset to use for reading the header  [string]
+      --path            limit commit range to commits affecting the specified path(s); applies if edit=false  [array]
+  -q, --quiet           toggle console output  [boolean] [default: false]
+  -t, --to              upper end of the commit range to lint; applies if edit=false  [string]
+  -V, --verbose         enable verbose output for reports without problems  [boolean]
+      --legacy-output   use the legacy input output format (single-line 'input: ...')  [boolean]
+  -s, --strict          enable strict mode; result code 2 for warnings, 3 for errors  [boolean]
+  -v, --version         display version information  [boolean]
+  -h, --help            Show help  [boolean]
+
+JavaScript and TypeScript configuration files are not supported.
+"#

@@ -1,0 +1,8 @@
+.blood/
+/commitlint-blood
+/target/
+.env
+.env.*
+.DS_Store
+*.log
+.blood/

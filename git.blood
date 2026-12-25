@@ -1,0 +1,166 @@
+/// Everything asked of git, always through the `git` program.
+namespace cml.git
+
+pub struct Result { pub code: u64, pub out: str, pub err: str }
+pub struct Failed { pub why: str }
+
+pub fn run(args: Vec<str>, cwd: str) -> Result needs { std.sys.Process } fails { Failed } {
+    let cmd = std.sys.command("git")
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.cwd = cwd.clone()
+    let done = try { std.sys.run_capture_batch([cmd], 1)? } catch { std.sys.IoError { .. } => fail Failed { why: "spawn git ENOENT" } }
+    if done[0].spawn.is_some() { fail Failed { why: "spawn git ENOENT" } }
+    let code = if done[0].status is .Code(c) { c.to_u64() } else { 128 }
+    Result { code, out: std.text.from_utf8_lossy(done[0].stdout), err: std.text.from_utf8_lossy(done[0].stderr) }
+}
+
+fn feed(args: Vec<str>, input: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    for a in args { cmd.args.push(a.clone()) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    // Git may stop reading early; what it printed still counts.
+    try { child.write_all(input)? } catch { std.sys.IoError { .. } => {} }
+    let done = std.sys.IoChild.close(move child)?
+    done.stdout
+}
+
+/// Runs git with `input` on standard input and returns what it prints, or nothing on failure.
+pub fn with_input(args: Vec<str>, input: str) -> str needs { std.sys.Process } {
+    try { feed(args, input)? } catch { std.sys.IoError { .. } => "" }
+}
+
+pub struct Range {
+    pub from: Option<str> = .None
+    pub to: Option<str> = .None
+    pub from_last_tag: bool = false
+    pub paths: Vec<str> = []
+    /// `--git-log-args`, split at spaces.
+    pub log_args: Vec<str> = []
+}
+
+fn last_message(paths: Vec<str>, cwd: str) -> Vec<str> needs { std.sys.Process } fails { Failed } {
+    let args: Vec<str> = ["log", "-1", "--pretty=format:%B"]
+    if paths.len() > 0 { args.push("--"); for p in paths { args.push(p.clone()) } }
+    let r = run(args, cwd)?
+    if paths.len() > 0 {
+        if r.code != 0 {
+            let why = cml.text.trim(r.err)
+            fail Failed { why: if why.len() > 0 { why } else { "Process exited with non-zero code" } }
+        }
+        if r.out.len() == 0 { return [] }
+    }
+    let s = r.out.clone()
+    if s.ends_with("\r\n") { s = s[0..s.len() - 2].clone() } else if s.ends_with("\n") { s = s[0..s.len() - 1].clone() }
+    if s.starts_with("\"") && s.ends_with("\"") { s = if s.len() > 1 { s[1..s.len() - 1].clone() } else { "" } }
+    [s]
+}
+
+/// The message of the newest commit.
+pub fn last(paths: Vec<str>, cwd: str) -> Vec<str> needs { std.sys.Process } fails { Failed } { last_message(paths, cwd)? }
+
+fn last_tag(cwd: str) -> str needs { std.sys.Process } fails { Failed } {
+    let r = run(["describe", "--abbrev=40", "--always", "--first-parent", "--long", "--tags"], cwd)?
+    let s = cml.text.trim(r.out)
+    // Without a tag this is a bare hash, which makes the range empty.
+    if s.len() <= 43 { return s }
+    let end = s.len() - 42
+    let cut = s[0..end].clone().rfind("-") ?? 0
+    s[0..cut].clone()
+}
+
+/// `--name=value` in the original's reading of `--git-log-args`.
+fn log_value(args: Vec<str>, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for a in args {
+        if a == "--" { break }
+        if a == "--$name" { found = .Some("true") }
+        else if a.starts_with("--$name=") { found = .Some(a[name.len() + 3..a.len()].clone()) }
+    }
+    found
+}
+
+const SCISSOR: str = "------------------------ >8 ------------------------"
+
+pub fn history(range: Range, cwd: str) -> Vec<str> needs { std.sys.Process } fails { Failed } {
+    let from = range.from.clone() ?? ""
+    if from.len() == 0 && range.from_last_tag { from = last_tag(cwd)? }
+    let to = range.to.clone() ?? "HEAD"
+    if from.len() > 0 {
+        // A shallow clone can lack the common ancestor; the log would then silently skip commits.
+        let r = run(["merge-base", from.clone(), to.clone()], cwd)?
+        if r.code == 1 {
+            fail Failed { why: "Cannot find merge-base between '$from' and '$to'. This typically indicates incomplete git history (e.g., a shallow clone). Consider fetching more history." }
+        }
+    }
+    let extra = range.log_args
+    let skip: u64 = 0
+    if log_value(extra, "skip") is .Some(v) {
+        skip = if v == "true" { 1 } else { std.num.parse_u64(v) ?? std.u64.MAX }
+        if skip == std.u64.MAX { fail Failed { why: "Invalid skip value: $v" } }
+    }
+    let format = log_value(extra, "format") ?? "%B"
+    let args: Vec<str> = ["log", "--format=$format%n$SCISSOR"]
+    if log_value(extra, "since") is .Some(v) { args.push("--since=$v") }
+    if log_value(extra, "reverse").is_some() { args.push("--reverse") }
+    if log_value(extra, "merges").is_some() { args.push("--merges") }
+    if log_value(extra, "firstParent").is_some() { args.push("--first-parent") }
+    args.push("--end-of-options")
+    args.push(if from.len() > 0 && to.len() > 0 { "$from..$to" } else { "$from$to" })
+    if range.paths.len() > 0 { args.push("--"); for p in range.paths { args.push(p.clone()) } }
+    let r = run(args, cwd)?
+    if r.code != 0 { fail Failed { why: cml.text.trim(r.err) } }
+    let out: Vec<str> = []
+    for m in r.out.split("$SCISSOR\n") {
+        if skip > 0 { skip -= 1; continue }
+        out.push(m.clone())
+    }
+    out
+}
+
+/// The nearest folder at or above `cwd` that holds `.git`.
+fn top_level(cwd: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = cwd.clone()
+    while true {
+        if std.sys.Fs.exists(std.path.join(dir, ".git")) ?? false { return .Some(dir) }
+        let up = std.path.parent(dir) ?? dir.clone()
+        if up == dir { break }
+        dir = up
+    }
+    .None
+}
+
+/// Reads the message git is about to commit. `file` is `None` for `.git/COMMIT_EDITMSG`.
+/// `shown_cwd` is the folder as the user wrote it.
+pub fn edit_message(file: Option<str>, cwd: str, shown_cwd: str) -> str needs { std.sys.Fs } fails { Failed } {
+    let .Some(top) = top_level(cwd) else { fail Failed { why: "Could not find git root from $shown_cwd" } }
+    let path = if file is .Some(f) { absolute(top, f) } else {
+        let dot = std.path.join(top, ".git")
+        let link = std.sys.Fs.read_text(dot) ?? ""
+        if link.len() == 0 { std.path.join(dot, "COMMIT_EDITMSG") }
+        else { std.path.join(absolute(top, link.replace("gitdir: ", "").replace("\n", "")), "COMMIT_EDITMSG") }
+    }
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .NotFound) { fail Failed { why: "cannot read $path" } }
+            let hint = if file.is_some() { "Check that the path passed to --edit exists and is readable." } else {
+                "--edit reads the message prepared by 'git commit' and is intended to run from a commit-msg hook. If you want to lint existing history, use --from / --to instead; to lint a specific file, pass its path as --edit <file>."
+            }
+            fail Failed { why: "No commit message file found at $path. $hint" }
+        }
+    }
+    "${std.text.from_utf8_lossy(bytes)}\n"
+}
+
+pub fn absolute(base: str, path: str) -> str {
+    std.path.normalize(if path.starts_with("/") { path.clone() } else { std.path.join(base, path) })
+}
+
+/// The text that starts a comment line, `#` unless git is configured otherwise.
+pub fn comment_text(cwd: str) -> str needs { std.sys.Process } {
+    let r = try { run(["config", "--get-regexp", "^core\\.comment(char|string)$"], cwd)? } catch { Failed { .. } => return "#" }
+    let value = ""
+    for line in r.out.split("\n") {
+        if line.len() > 0 { value = line[std.num.min((line.find(" ") ?? line.len()) + 1, line.len())..line.len()].clone() }
+    }
+    if value.len() == 0 || std.text.lower(value) == "auto" { "#" } else { value }
+}

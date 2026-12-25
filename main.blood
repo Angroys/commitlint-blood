@@ -1,0 +1,193 @@
+/// Checks commit messages against rules, like commitlint, for JSON and YAML configurations.
+namespace cml
+
+const EMPTY_RULES: str = "Please add rules to your `commitlint.config.js`
+    - Getting started guide: https://commitlint.js.org/guides/getting-started
+    - Example config: https://github.com/conventional-changelog/commitlint/blob/master/%40commitlint/config-conventional/src/index.ts
+    - Or run commitlint with the built-in default config: commitlint --default-config"
+
+const NO_INPUT: str = "[input] is required: supply via stdin, or --env or --edit or --last or --from and --to"
+const LAST_ALONE: str = "Please use the --last flag alone. The --last flag should not be used with --to or --from or --edit."
+
+/// The run ends here with this exit code; everything to say has been said.
+struct Stop { code: u8 }
+
+fn out(s: str) needs { std.sys.Stdio } {
+    // Nobody is left to tell when standard output is closed.
+    try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => {} }
+}
+
+fn complain(why: str, code: u8) -> Stop needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(why)
+    Stop { code }
+}
+
+/// What `--edit` and `--env` ask for.
+enum Edit { No, Default, File { path: str } }
+
+fn edit_of(f: cml.args.Flags) -> Edit needs { std.sys.Env, std.sys.Stdio } fails { Stop } {
+    if f.env.len() > 0 {
+        let .Some(path) = std.sys.Env.var(f.env) else {
+            fail complain("Error: Received '${f.env}' as value for -E | --env, but environment variable '${f.env}' is not available globally", 1)
+        }
+        return if path.len() == 0 { .Default } else { .File { path } }
+    }
+    let .Some(e) = f.edit.clone() else { return .No }
+    if e.len() == 0 { return .Default }
+    let git = e == "$$GIT_PARAMS" || e == "%GIT_PARAMS%"
+    if git || e == "$$HUSKY_GIT_PARAMS" || e == "%HUSKY_GIT_PARAMS%" {
+        std.sys.Stdio.eprintln("Using environment variable syntax ($e) in -e |--edit is deprecated. Use '{-E|--env} HUSKY_GIT_PARAMS instead'")
+        if git { if std.sys.Env.var("GIT_PARAMS") is .Some(path) { return .File { path } } }
+        if std.sys.Env.var("HUSKY_GIT_PARAMS") is .Some(path) { return .File { path } }
+        fail complain("Error: Received $e as value for -e | --edit, but GIT_PARAMS or HUSKY_GIT_PARAMS are not available globally.", 1)
+    }
+    .File { path: e }
+}
+
+fn read_stdin() -> str needs { std.sys.Stdio } {
+    if std.sys.Stdio.is_tty(0) { return "" }
+    try { std.text.from_utf8_lossy(std.sys.Stdio.read_all_bytes(std.u64.MAX)?) } catch { std.sys.IoError { .. } => "" }
+}
+
+fn read_git(f: cml.args.Flags, edit: Edit, cwd: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { cml.git.Failed } {
+    match edit {
+        .Default => return [cml.git.edit_message(.None, cwd, if f.cwd.len() > 0 { f.cwd } else { cwd })?]
+        .File { path } => return [cml.git.edit_message(.Some(path.clone()), cwd, if f.cwd.len() > 0 { f.cwd } else { cwd })?]
+        .No => {}
+    }
+    let paths: Vec<str> = []
+    for p in f.paths { if p.len() > 0 { paths.push(p.clone()) } }
+    if f.last ?? false { return cml.git.last(paths, cwd)? }
+    let log_args: Vec<str> = []
+    for a in f.git_log_args.split(" ") { if a.len() > 0 { log_args.push(a.clone()) } }
+    cml.git.history(cml.git.Range { from: f.from.clone(), to: f.to.clone(), from_last_tag: f.from_last_tag ?? false, paths, log_args }, cwd)?
+}
+
+/// Checks one message. A message that is ignored or empty has no problems.
+fn lint(message: str, c: cml.config.Config, o: cml.parse.Options) -> cml.format.Result
+    needs { std.sys.Process } fails { cml.config.Bad, cml.rules.RuleError } {
+    let r = cml.format.Result { input: message.clone() }
+    if c.default_ignores && cml.ignore.ignored(cml.text.trim_end(message)) { return r }
+    let commit = cml.parse.parse(message, o)
+    if commit.header.is_none() && commit.body.is_none() && commit.footer.is_none() { return r }
+    for rule in cml.config.rules(c.value)? {
+        let v = cml.rules.run(rule, commit)?
+        if v.ok { continue }
+        let p = cml.format.Problem { level: rule.level, name: rule.name.clone(), message: v.message.clone() }
+        if rule.level == 2 { r.errors.push(p) } else { r.warnings.push(p) }
+    }
+    r.input = cml.parse.shown(message, o.comment)
+    r
+}
+
+fn is_set(name: str) -> bool needs { std.sys.Env } { (std.sys.Env.var(name) ?? "").len() > 0 }
+
+/// Colours are used when the terminal can show them, or when asked for.
+fn wants_color(f: cml.args.Flags, args: Vec<str>) -> bool needs { std.sys.Env, std.sys.Stdio } {
+    if !(f.color ?? true) || args.contains("--no-color") { return false }
+    if is_set("NO_COLOR") { return false }
+    is_set("FORCE_COLOR") || args.contains("--color") || is_set("CI")
+        || (std.sys.Stdio.is_tty(1) && (std.sys.Env.var("TERM") ?? "") != "dumb")
+}
+
+fn check_flags(f: cml.args.Flags, editing: bool) needs { std.sys.Stdio } fails { Stop } {
+    if f.last.is_some() && (f.from.is_some() || f.to.is_some() || editing) {
+        out("${cml.args.HELP}$LAST_ALONE\n")
+        fail Stop { code: 1 }
+    }
+    if f.from is .Some(from) {
+        if f.to is .Some(to) {
+            if from == to {
+                out(cml.args.HELP)
+                fail complain("Invalid input flags: --from and --to point to the same commit. To lint that single commit, use --last (if HEAD) or --from ${from}^ --to $from.", 9)
+            }
+        }
+    }
+}
+
+fn folder(f: cml.args.Flags) -> str needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let here = std.sys.Fs.resolve(".") ?? "/"
+    if f.cwd.len() == 0 { return here }
+    let cwd = cml.git.absolute(here, f.cwd)
+    let is_dir = try { std.sys.Fs.stat(cwd)?.kind is .Dir } catch {
+        std.sys.IoError { .. } => fail complain("The specified --cwd directory \"${f.cwd}\" does not exist.", 1)
+    }
+    if !is_dir { fail complain("The specified --cwd path \"${f.cwd}\" is not a directory.", 1) }
+    cwd
+}
+
+fn exit_code(results: Vec<cml.format.Result>, strict: bool, empty_rules: bool) -> u8 {
+    let errors: u64 = 0
+    let warnings: u64 = 0
+    for r in results { errors += r.errors.len(); warnings += r.warnings.len() }
+    if strict && errors > 0 { 3 } else if strict && warnings > 0 { 2 } else if empty_rules { 9 } else if errors > 0 { 1 } else { 0 }
+}
+
+fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let f = try { cml.args.parse(args)? } catch { cml.args.Usage { why } => fail complain("${cml.args.HELP}\n$why", 1) }
+    if f.help { out(cml.args.HELP); return 0 }
+    if f.version { out("commitlint-blood ${cml.args.VERSION}\n"); return 0 }
+    let edit = edit_of(f)?
+    let editing = !(edit is .No)
+    let cwd = folder(f)?
+    let request = cml.config.Request {
+        cwd: cwd.clone(), file: f.config.clone(), extends: f.extends.clone(), parser_preset: f.parser_preset.clone(),
+        default_config: f.default_config
+    }
+    if f.print_config is .Some(kind) {
+        let c = try { cml.config.load(request)? } catch { cml.config.Bad { why } => fail complain("Error: $why", 1) }
+        let json = cml.config.describe(c)
+        out("${if kind == "json" { json } else { std.json.format_pretty(json) ?? json }}\n")
+        return 0
+    }
+    check_flags(f, editing)?
+    let has_path = false
+    for p in f.paths { if p.len() > 0 { has_path = true } }
+    let from_git = editing || f.from.is_some() || f.to.is_some() || f.from_last_tag.is_some() || f.last.is_some() || has_path
+    let input: Vec<str> = []
+    if from_git { input = try { read_git(f, edit, cwd)? } catch { cml.git.Failed { why } => fail complain(why, 1) } }
+    else { input.push(read_stdin()) }
+    let messages: Vec<str> = []
+    for m in input { if !cml.text.all_space(m) { messages.push(m.clone()) } }
+    if messages.len() == 0 && !from_git {
+        out("${cml.args.HELP}$NO_INPUT\n")
+        return 1
+    }
+
+    let c = try { cml.config.load(request)? } catch { cml.config.Bad { why } => fail complain("Error: $why", 1) }
+    let format = if f.format.len() > 0 { f.format.clone() } else { c.formatter.clone() }
+    if format != "@commitlint/format" { fail complain("Error: Using format $format, but cannot find the module.", 1) }
+    let options = c.options.clone()
+    if editing { options.comment = cml.git.comment_text(cwd) }
+    let results: Vec<cml.format.Result> = []
+    for m in messages {
+        results.push(try { lint(m, c, options)? } catch {
+            cml.config.Bad { why } => fail complain("Error: $why", 1)
+            cml.rules.RuleError { why } => fail complain("Error: $why", 1)
+        })
+    }
+    let empty_rules = !cml.config.has_rules(c.value)
+    if empty_rules {
+        let problem = cml.format.Problem { level: 2, name: "empty-rules", message: EMPTY_RULES.clone() }
+        let shown = if results.len() > 0 { results[0].input.clone() } else { "" }
+        results = [cml.format.Result { input: shown, errors: [problem] }]
+    }
+    let help = cml.text.trim(f.help_url)
+    let style = cml.format.Style {
+        color: wants_color(f, args), verbose: f.verbose, legacy: f.legacy, help_url: if help.len() > 0 { help } else { c.help_url.clone() }
+    }
+    if !f.quiet {
+        let text = cml.format.report(results, style)
+        if text.len() > 0 { out("$text\n") }
+        if !empty_rules && !editing && messages.len() == 0 && has_path {
+            let paths: Vec<str> = []
+            for p in f.paths { if p.len() > 0 { paths.push(p.clone()) } }
+            std.sys.Stdio.eprintln("No commits matched --path (${std.text.join(paths, ", ")}); nothing to lint.")
+        }
+    }
+    exit_code(results, f.strict, empty_rules)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } { try { run(std.os.args())? } catch { Stop { code } => code } }
+}

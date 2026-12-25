@@ -1,0 +1,263 @@
+/// Expected values were checked against commitlint 21.3.0.
+namespace cml
+
+fn value(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(text)? }
+
+/// Checks `message` with `rules` (JSON) and returns one line per problem.
+fn problems(message: str, rules: str, preset: str) -> str needs { std.sys.Process } {
+    try {
+        let v = value(rules)?
+        let o = cml.parse.Options {}
+        if preset == "conventional" { o.header = .Bang; o.notes = ["BREAKING CHANGE", "BREAKING-CHANGE"] }
+        let c = cml.config.Config { value: v, options: o.clone(), default_ignores: true, help_url: "", formatter: "" }
+        let r = lint(message, c, o)?
+        let out: Vec<str> = []
+        for p in r.errors { out.push("${p.message} [${p.name}]") }
+        for p in r.warnings { out.push("? ${p.message} [${p.name}]") }
+        std.text.join(out, "\n")
+    } catch {
+        std.json.Bad { .. } => "bad json"
+        cml.config.Bad { why } => "error: $why"
+        cml.rules.RuleError { why } => "error: $why"
+    }
+}
+
+fn conventional(message: str) -> str needs { std.sys.Process } { problems(message, cml.config.CONVENTIONAL, "conventional") }
+
+fn one(message: str, rule: str) -> str needs { std.sys.Process } { problems(message, "{\"rules\":{$rule}}", "conventional") }
+
+/// Runs the whole program quietly in `dir`.
+fn exit(dir: str, args: Vec<str>) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let all: Vec<str> = ["-q", "-d", dir.clone()]
+    for a in args { all.push(a.clone()) }
+    try { run(all)?.to_u64() } catch { Stop { code } => code.to_u64() }
+}
+
+fn write(dir: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(std.path.join(dir, name), text)?
+}
+
+/// The merged rules for the files in `dir`, or the error.
+fn loaded(dir: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    try {
+        let c = cml.config.load(cml.config.Request { cwd: dir.clone() })?
+        std.json.Value.encode(c.value.get("rules") ?? std.json.Value.Null)
+    } catch { cml.config.Bad { why } => "error: ${why.replace(dir, "DIR")}" }
+}
+
+fn git(dir: str, args: Vec<str>) -> u64 needs { std.sys.Process } {
+    let all: Vec<str> = ["-c", "user.name=a", "-c", "user.email=a@example.com", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"]
+    for a in args { all.push(a.clone()) }
+    try { cml.git.run(all, dir)?.code } catch { cml.git.Failed { .. } => 99 }
+}
+
+test "header parts" {
+    let c = cml.parse.parse("feat(core)!: add x\n\nbody\n\nCloses #1", cml.parse.Options { header: .Bang })
+    assert (c.kind ?? "") == "feat"
+    assert (c.scope ?? "") == "core"
+    assert (c.subject ?? "") == "add x"
+    assert (c.body ?? "") == "body"
+    assert (c.footer ?? "") == "Closes #1"
+    assert c.has_reference
+}
+
+test "the plain header pattern refuses an exclamation mark" {
+    provide { std.sys.Host } {
+        let c = cml.parse.parse("feat!: x", cml.parse.Options {})
+        assert c.kind.is_none()
+        assert (c.header ?? "") == "feat!: x"
+    }
+}
+
+test "the last closing bracket ends the scope" {
+    let c = cml.parse.parse("fix(a)(b): c): d", cml.parse.Options {})
+    assert (c.scope ?? "") == "a)(b): c"
+}
+
+test "notes and trailers go to the footer" {
+    let c = cml.parse.parse("feat: x\n\nbody\nBREAKING CHANGE: y\nmore\n\nRefs: z", cml.parse.Options {})
+    assert (c.body ?? "") == "body"
+    assert (c.footer ?? "") == "BREAKING CHANGE: y\nmore\n\nRefs: z"
+}
+
+test "a web address hides references in its part of the line" {
+    assert !cml.parse.parse("feat: see https://a.b/c#1", cml.parse.Options {}).has_reference
+    assert cml.parse.parse("feat: https://a.b/c fixes #9", cml.parse.Options {}).has_reference
+    assert !cml.parse.parse("feat: x #abc", cml.parse.Options {}).has_reference
+}
+
+test "comments and the scissors line are dropped" {
+    provide { std.sys.Host } {
+        let o = cml.parse.Options { comment: "#" }
+        let text = "feat: x\n# note\nbody\n# ------------------------ >8 ------------------------\ndiff"
+        assert (cml.parse.parse(text, o).body ?? "") == "body"
+        assert cml.parse.shown(text, "#") == "feat: x\nbody"
+        assert cml.parse.parse("# only\n", o).header.is_none()
+    }
+}
+
+test "good messages pass the conventional rules" {
+    provide { std.sys.Host } {
+        assert conventional("feat: add x") == ""
+        assert conventional("fix(api)!: drop y\n\nBREAKING CHANGE: y is gone") == ""
+    }
+}
+
+test "the conventional rules" {
+    provide { std.sys.Host } {
+        assert conventional("Foo: Bar.") == "subject must not be sentence-case [subject-case]\nsubject may not end with full stop [subject-full-stop]\ntype must be lower-case [type-case]\ntype must be one of [build, chore, ci, docs, feat, fix, perf, refactor, revert, style, test] [type-enum]"
+        assert conventional("nothing here") == "subject may not be empty [subject-empty]\ntype may not be empty [type-empty]"
+        assert conventional("feat: x\nbody") == "? body must have leading blank line [body-leading-blank]"
+        assert conventional("feat: x\n\nbody\nRefs: 1") == "? footer must have leading blank line [footer-leading-blank]"
+        assert conventional(" feat: x").contains("header must not start with whitespace [header-trim]")
+        assert conventional("BREAKING CHANGE: x").contains("[header-breaking-change]")
+    }
+}
+
+test "lengths count UTF-16 units and spare links and co-authors" {
+    provide { std.sys.Host } {
+        assert conventional("feat: ${"a".repeat(94)}") == ""
+        assert conventional("feat: ${"a".repeat(95)}") == "header must not be longer than 100 characters, current length is 101 [header-max-length]"
+        assert conventional("feat: ${"😀".repeat(48)}").contains("current length is 102")
+        assert conventional("feat: x\n\n${"y".repeat(101)}") == "body's lines must not be longer than 100 characters [body-max-line-length]"
+        assert conventional("feat: x\n\nhttps://example.com/${"y".repeat(101)}") == ""
+        assert conventional("feat: x\n\nCo-authored-by: ${"N".repeat(100)} <n@example.com>") == ""
+    }
+}
+
+test "letter cases" {
+    let cases: Vec<(str, str, bool)> = [
+        ("fooBar", "camel-case", true), ("foo-bar", "camel-case", false), ("XMLHttp", "camel-case", false),
+        ("foo-bar", "kebab-case", true), ("foo-bar2", "kebab-case", false), ("foo_bar", "snake-case", true),
+        ("FooBar", "pascal-case", true), ("Foo Bar", "start-case", true), ("foo Bar", "start-case", false),
+        ("Foo bar", "sentence-case", true), ("FOO", "upper-case", true), ("STRASSE ß", "upper-case", false),
+        ("foo `Bar` \"Baz\"", "lower-case", true), ("don't Stop", "lower-case", false), ("2FA", "lower-case", true),
+        ("é", "camel-case", false), ("a𐐀", "camel-case", true)
+    ]
+    for (text, name, want) in cases { assert cml.case.matches(text, name)? == want }
+}
+
+test "messages that are skipped" {
+    for m in ["Merge pull request #1", "Merge branch 'a' into b", "Merge a into b", "Merge tag v1", "Merged PR 1: x", "Merged a into b",
+        "Merge remote-tracking branch x", "Automatic merge", "Auto-merged a into b", "Revert \"x\"", "reapply x", "fixup! x", "squash! x",
+        "amend! x", "v1.2.3", "1.2.3-rc.1+b", "chore(release): 1.2.3 [skip ci]", "chore: v1.2.3 (ci skip)"] { assert cml.ignore.ignored(m) }
+    for m in ["Merge", "Mergeinto", "Revert", "revert: x", "1.2", "1.02.3", "1.2.3-01", "feat: 1.2.3", "fixup x"] { assert !cml.ignore.ignored(m) }
+}
+
+test "rules outside the conventional set" {
+    provide { std.sys.Host } {
+        assert one("feat(a/c): x", "\"scope-enum\":[2,\"always\",[\"a\",\"b\"]]") == "scope must be one of [a, b] [scope-enum]"
+        assert one("feat(a, b): x", "\"scope-enum\":[2,\"always\",[\"a\",\"b\"]]") == ""
+        assert one("feat(z): x", "\"scope-enum\":[2,\"always\",{\"scopes\":[\"z\"],\"scopesByType\":{\"feat\":[\"q\"]}}]") == "scope must be one of [q] for type feat [scope-enum]"
+        assert one("feat(): x", "\"scope-empty\":[2,\"always\"]") == "scope must be empty, remove the empty \"()\" [scope-empty]"
+        assert one("feat: x", "\"references-empty\":[1,\"never\"]") == "? references may not be empty [references-empty]"
+        assert one("feat: x", "\"signed-off-by\":[2,\"always\",\"Signed-off-by:\"]") == "message must be signed off [signed-off-by]"
+        assert one("feat: x\n\nSigned-off-by: a <a@example.com>", "\"signed-off-by\":[2,\"always\",\"Signed-off-by:\"]") == ""
+        assert one("feat: x\n\nSigned-off-by: a <a@example.com>", "\"trailer-exists\":[2,\"always\",\"Signed-off-by:\"]") == ""
+        assert one("feat: x", "\"trailer-exists\":[2,\"always\",\"Signed-off-by:\"]") == "message must have `Signed-off-by:` trailer [trailer-exists]"
+        assert one("feat!: x", "\"breaking-change-exclamation-mark\":[2,\"always\"]").contains("[breaking-change-exclamation-mark]")
+    }
+}
+
+test "bad rule settings are errors" {
+    provide { std.sys.Host } {
+        assert one("x", "\"nope\":[2,\"always\"]").starts_with("error: Found rules without implementation: nope.\nSupported rules are: body-case, ")
+        assert one("x", "\"type-enum\":[2]") == "error: config for rule type-enum must be 2 or 3 items long, received [ 2 ] of length 1"
+        assert one("X: y", "\"type-case\":[2,\"always\",\"bogus\"]") == "error: to-case: Unknown target case \"bogus\""
+        assert one("x", "\"type-enum\":[0]") == ""
+    }
+}
+
+test "the shape of a configuration" {
+    let cases: Vec<(str, str)> = [
+        ("5", "Config has the wrong type - must be object."),
+        ("{\"defaultIgnores\":5}", "Property \"defaultIgnores\" has the wrong type - must be boolean."),
+        ("{\"rules\":{\"a/b\":[3,\"always\"]}}", "\"/rules/a~1b/0\" must be equal to one of the allowed values. Value: 3.\n\t- \"/rules/a~1b\" should be a function. Value: [3,\"always\"].\n\t- \"/rules/a~1b\" must match exactly one schema in oneOf. Value: [3,\"always\"].")
+    ]
+    for (text, want) in cases {
+        let v = value(text)?
+        let got = try { cml.config.check_shape("P", v)?; "" } catch { cml.config.Bad { why } => why }
+        assert got == "Commitlint configuration in P is invalid:\n\t- $want"
+    }
+}
+
+test "command line" {
+    let f = cml.args.parse(["-Vq", "--helpUrl", "u", "-x", "a", "b", "--no-color", "-e", "--from=x", "--strict", "false"])?
+    assert f.verbose && f.quiet && !f.strict
+    assert f.help_url == "u"
+    assert f.extends == ["a", "b"]
+    assert f.color is .Some(false)
+    assert f.edit is .Some("")
+    assert f.from is .Some("x")
+    let why = try { cml.args.parse(["a", "--b"])?; "" } catch { cml.args.Usage { why } => why }
+    assert why == "Unknown arguments: a, b"
+}
+
+test "the report" {
+    provide { std.sys.Host } {
+        let p = cml.format.Problem { level: 1, name: "n", message: "m" }
+        let r = cml.format.Result { input: "x", warnings: [p] }
+        assert cml.format.report([r.clone()], cml.format.Style { help_url: "u" }) == "⧗   --- input ---\nx\n⚠   m [n]\n\n⚠   found 0 problems, 1 warnings\nⓘ   Get help: u\n"
+        assert cml.format.report([r], cml.format.Style { color: true, legacy: true }).starts_with("\u{1b}[90m⧗\u{1b}[39m   input: \u{1b}[1mx\u{1b}[22m\n\u{1b}[33m⚠\u{1b}[39m   m \u{1b}[90m[n]\u{1b}[39m")
+        assert cml.format.report([cml.format.Result { input: "x" }], cml.format.Style {}) == ""
+    }
+}
+
+test "configuration files" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("cml")?
+        let dir = t.path()
+        defer t.close_quiet()
+        write(dir, ".commitlintrc.yaml", "# c\nextends: [./base.json]\nrules:\n  type-enum: [2, always, [a, 1, 0x10, ~, 'q']]\n  header-max-length: [2, always, .inf]\n")?
+        write(dir, "base.json", "{\"rules\":{\"type-empty\":[2,\"never\"],\"type-enum\":[1,\"never\"]}}")?
+        assert loaded(dir) == "{\"type-empty\":[2,\"never\"],\"type-enum\":[2,\"always\",[\"a\",1,16,null,\"q\"]],\"header-max-length\":[2,\"always\",\"Infinity\"]}"
+        write(dir, "package.json", "{\"name\":\"x\"}")?
+        assert loaded(dir).starts_with("{\"type-empty\"")
+        write(dir, "package.json", "{\"commitlint\":{\"rules\":{\"type-case\":[0]}}}")?
+        assert loaded(dir) == "{\"type-case\":[0]}"
+        write(dir, "package.json", "{")?
+        assert loaded(dir).starts_with("error: JSONError: JSON Error in DIR/package.json:")
+    }
+}
+
+test "JavaScript configuration files are refused, never skipped" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("cml")?
+        let dir = t.path()
+        defer t.close_quiet()
+        write(dir, "commitlint.config.js", "export default {}")?
+        assert loaded(dir).starts_with("error: JavaScript and TypeScript configuration files are not supported: DIR/commitlint.config.js")
+        write(dir, ".commitlintrc.json", "{\"extends\":[\"./commitlint.config.js\"]}")?
+        assert loaded(dir).starts_with("error: JavaScript and TypeScript")
+        write(dir, ".commitlintrc.json", "{\"plugins\":[\"x\"]}")?
+        assert loaded(dir) == "error: plugins are not supported: [\"x\"]"
+    }
+}
+
+test "git history, the edited message and exit codes" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("cml")?
+        let dir = t.path()
+        defer t.close_quiet()
+        assert exit(dir, ["--last"]) == 9
+        assert git(dir, ["init", "-q"]) == 0
+        write(dir, ".commitlintrc.json", "{\"extends\":[\"@commitlint/config-conventional\"]}")?
+        for m in ["feat: a", "Bad one.", "fix: b", "fix: c\nbody"] { assert git(dir, ["commit", "-q", "--allow-empty", "--cleanup=verbatim", "-m", m.clone()]) == 0 }
+        assert exit(dir, ["--from", "HEAD~2"]) == 0
+        assert exit(dir, ["--from", "HEAD~3"]) == 1
+        assert exit(dir, ["--from", "HEAD~2", "--to", "HEAD~1"]) == 0
+        assert exit(dir, ["--from", "HEAD~3", "--to", "HEAD~1"]) == 1
+        assert exit(dir, ["--from", "HEAD~3", "--to", "HEAD~2"]) == 1
+        assert exit(dir, ["--last"]) == 0
+        assert exit(dir, ["--last", "--strict"]) == 2
+        assert exit(dir, ["--to", "HEAD", "--strict"]) == 3
+        write(dir, ".git/COMMIT_EDITMSG", "feat: x\n# Please write a message\n")?
+        assert exit(dir, ["--edit"]) == 0
+        write(dir, "msg", "Feat: x\n")?
+        assert exit(dir, ["--edit", "msg"]) == 1
+        assert exit(dir, ["--edit", "none"]) == 1
+        write(dir, ".commitlintrc.json", "{\"rules\":{}}")?
+        assert exit(dir, ["--last"]) == 9
+        assert exit(dir, ["--last", "--default-config"]) == 0
+    }
+}

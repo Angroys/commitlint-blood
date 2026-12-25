@@ -1,0 +1,10 @@
+Package {
+    name: "cml"
+    version: "0.1.0"
+    entry: "cml.main"
+    caps: [.Env, .Fs, .Process, .Stdio]
+    deps: [
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "yaml", source: .Blood }
+    ]
+}
