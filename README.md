@@ -1,13 +1,13 @@
-# commitlint-blood
+# commitlint-blood: a commitlint alternative in Blood for checking Conventional Commits messages
 
-Checks commit messages against the [Conventional Commits](https://www.conventionalcommits.org) rules. It is a small rewrite of [commitlint](https://github.com/conventional-changelog/commitlint) in Blood, with the same messages and exit codes, and it needs neither Node nor `node_modules`.
+commitlint-blood is an independent rewrite of [commitlint](https://github.com/conventional-changelog/commitlint) in [Blood](https://github.com/anomalyco/blood) that checks commit messages against the [Conventional Commits](https://www.conventionalcommits.org) rules with the same messages and exit codes. It is for developers who lint commits in git hooks or scripts and want fast startup without installing Node or `node_modules`. JavaScript and TypeScript configuration files are not supported: configurations must be written as JSON or YAML, and if the first configuration found is a `.js` or `.ts` file, the tool stops with an error instead of skipping it. Blood is pre-alpha and this first version is not a full copy of commitlint yet, so expect rough edges.
 
 **JavaScript and TypeScript configuration files are not supported.** Write the configuration as JSON or YAML. If the first configuration found is a `.js` or `.ts` file, the tool stops with an error instead of skipping it.
 
-Blood is pre-alpha, so expect rough edges.
-
 > **Not a full copy yet.** This first version does part of what commitlint does. The goal is an exact copy, and the missing parts
 > are listed below.
+
+Part of [Mac on Blood](https://github.com/Angroys/mac-on-blood), a collection of open source tools and Python libraries rebuilt in Blood.
 
 ## Build
 
@@ -71,3 +71,17 @@ Reports for tens of thousands of random messages, under five configurations, wer
 ## Credit and licence
 
 MIT, like the original. The rules, messages and patterns come from commitlint by Mario Nebl and its contributors, and from conventional-commits-parser, es-toolkit and lodash. See [LICENSE](LICENSE). This project is not affiliated with commitlint.
+
+## Questions
+
+### Can commitlint-blood replace commitlint in git hooks and repositories?
+
+It implements all 39 rules, built-in commitlint 21.3.0 conventional and angular configs, JSON and YAML configuration files, and matched 453 of 474 tested CLI cases. However, Blood is pre-alpha and this is a partial first version: it does not support JavaScript or TypeScript configs, plugins, custom ignores, JavaScript presets, custom formatters, --options, $import, or global package lookups. Building it currently requires Blood 0.0.23, git, and the Xcode Command Line Tools on Apple silicon.
+
+### How fast is commitlint-blood compared to Node commitlint?
+
+In measurements by this project against commitlint 21.3.0 on Apple silicon with Node 26, checking one commit message from standard input took 5 ms and 2.8 MB peak memory versus 330 ms and 76 MB for commitlint. Checking 2,000 commits with --from took 86 ms and 6.9 MB versus 520 ms and 209 MB. The binary is 1.5 MB compared to 28 MB of node_modules plus Node.
+
+### What configuration files does commitlint-blood accept compared to commitlint?
+
+It reads configuration from package.json, package.yaml, .commitlintrc, and .commitlintrc.json, .yaml, or .yml, and ships with @commitlint/config-conventional and @commitlint/config-angular from commitlint 21.3.0 built in. You can also use --default-config or extend other local JSON files. If the first configuration file found is a .js or .ts file, commitlint-blood stops with an error instead of skipping it.
